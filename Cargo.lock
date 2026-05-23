@@ -381,6 +381,7 @@ name = "forge-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "forge-core",
  "forge-llm",
@@ -404,6 +405,7 @@ dependencies = [
  "chrono",
  "forge-llm",
  "forge-pe",
+ "forge-store",
  "forge-tools",
  "forge-types",
  "futures",

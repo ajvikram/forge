@@ -8,23 +8,27 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forge_core::{
     checkpoint::{load_checkpoint, restore_files},
+    episodes::Memory,
     hw, init as core_init,
     replay::{read_transcript_events, scripted_from_events},
     run::{ExitReason, RunInputs},
-    run_task, Compactor, QuietRenderer, Renderer, StdoutRenderer, ToolRouter,
+    run_task, Compactor, LlmSummarizer, QuietRenderer, Renderer, StdoutRenderer, Summarizer,
+    ToolRouter,
 };
-use forge_llm::{ChatResponse, Client, OllamaClient, ScriptedClient, ToolCall, Usage};
+use forge_llm::{
+    ChatResponse, Client, Embedder, OllamaClient, OllamaEmbedder, ScriptedClient, ToolCall, Usage,
+};
 use forge_pe::{
     policies::{NetworkBoundaryPolicy, ShellAllowlistPolicy, SyntaxOnDiskPolicy, TestFirstPolicy},
     PolicyEngine,
 };
-use forge_store::{MemoTool, SqliteCache, SqliteStore, ToolCache};
+use forge_store::{MemoTool, SqliteCache, SqliteEpisodeStore, SqliteStore, ToolCache};
 use forge_tools::{
     code::CodeOutline,
     fs::{FsGrep, FsList, FsRead, FsWrite},
     is_forbidden_in_m0,
     lint::LintRun,
-    shell::ShellExec,
+    shell::{SandboxConfig, ShellExec},
     test::TestRun,
     web::{WebFetch, WebSearch},
     DEFAULT_ENABLED_TOOLS, NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS,
@@ -78,6 +82,14 @@ enum Command {
         /// Allow tools that touch the network (web.search etc.).
         #[arg(long)]
         allow_network: bool,
+        /// Skip episodic-memory retrieval + recording for this run.
+        #[arg(long)]
+        no_memory: bool,
+        /// Run every shell.exec inside this container image (docker/podman).
+        /// Mounts `repo_root` at /work, network disabled by default. Example:
+        /// `--sandbox python:3.12-slim`.
+        #[arg(long, value_name = "IMAGE")]
+        sandbox: Option<String>,
         /// Suppress progress output; print only the run directory on exit.
         #[arg(long)]
         quiet: bool,
@@ -138,9 +150,36 @@ enum Command {
         #[arg(long)]
         allow_shell: bool,
     },
+    /// Inspect, search, and prune the episodic memory store.
+    #[command(subcommand)]
+    Memory(MemoryCmd),
     /// Debug helpers (not stable; subject to change).
     #[command(subcommand)]
     Config(ConfigCmd),
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryCmd {
+    /// List every recorded episode in this repo's memory store.
+    List {
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+    },
+    /// Search past episodes by similarity to a free-text query. Requires
+    /// the embedder (Ollama + nomic-embed-text or override).
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+    },
+    /// Delete an episode by run id.
+    Forget {
+        run_id: String,
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -212,6 +251,7 @@ fn resolve_model(cfg: &Config) -> String {
 fn build_router(
     allow_shell: bool,
     allow_network: bool,
+    sandbox: Option<&str>,
     cache: Option<Arc<dyn ToolCache>>,
 ) -> ToolRouter {
     let mut r = ToolRouter::new();
@@ -225,10 +265,16 @@ fn build_router(
         ("lint.run", Arc::new(LintRun)),
         (
             "shell.exec",
-            Arc::new(if allow_shell {
-                ShellExec::allowing_arbitrary()
-            } else {
-                ShellExec::default()
+            Arc::new({
+                let base = if allow_shell {
+                    ShellExec::allowing_arbitrary()
+                } else {
+                    ShellExec::default()
+                };
+                match sandbox {
+                    Some(image) => base.with_sandbox(SandboxConfig::new(image)),
+                    None => base,
+                }
             }),
         ),
     ];
@@ -275,6 +321,29 @@ fn default_policy_engine(network_tool_ids: &'static [&'static str]) -> Arc<Polic
 /// with PE4 so the runtime gate and the registration list can't drift.
 const NETWORK_TOOL_IDS: &[&str] = TOOLS_NETWORK_IDS;
 
+/// Default embedding model. Override at runtime via `FORGE_EMBED_MODEL`.
+const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
+
+/// Build the episodic-memory bundle. Reuses the per-repo SQLite at
+/// `.forge/memory.db` (shared with `MemoTool`); the embedder targets the
+/// same Ollama backend as the chat model. Returns `None` if the embedder
+/// cannot be built, so memory is best-effort.
+fn build_memory(repo_root: &std::path::Path, backend_url: &str) -> Result<Memory> {
+    let dir = repo_root.join(".forge");
+    std::fs::create_dir_all(&dir).context("creating .forge dir")?;
+    let store = Arc::new(SqliteStore::open(dir.join("memory.db")).context("opening memory.db")?);
+    let episode_store: Arc<dyn forge_store::EpisodeStore> =
+        Arc::new(SqliteEpisodeStore::new(store));
+    let model =
+        std::env::var("FORGE_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_EMBED_MODEL.to_string());
+    let embedder: Arc<dyn Embedder> =
+        Arc::new(OllamaEmbedder::new(backend_url, model).context("building embedder")?);
+    Ok(Memory {
+        store: episode_store,
+        embedder,
+    })
+}
+
 /// Open (or create) `<repo>/.forge/memory.db` and return a `ToolCache` over
 /// it. Failures bubble up — the agent will only run when its memory layer
 /// works.
@@ -285,11 +354,14 @@ fn open_repo_cache(repo_root: &std::path::Path) -> Result<Arc<dyn ToolCache>> {
     Ok(Arc::new(SqliteCache::new(store)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_do(
     cli: &Cli,
     task: &str,
     allow_shell: bool,
     allow_network: bool,
+    no_memory: bool,
+    sandbox: Option<&str>,
     quiet: bool,
     repo: Option<PathBuf>,
 ) -> Result<()> {
@@ -304,12 +376,34 @@ async fn cmd_do(
         OllamaClient::new(cfg.model.backend_url.clone()).context("building Ollama client")?,
     );
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(allow_shell, allow_network, Some(cache)));
+    let router = Arc::new(build_router(
+        allow_shell,
+        allow_network,
+        sandbox,
+        Some(cache),
+    ));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
         Arc::new(StdoutRenderer::new())
     };
+    let memory = if no_memory {
+        None
+    } else {
+        match build_memory(&repo_root, &cfg.model.backend_url) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!(err = %e, "memory disabled (could not build embedder)");
+                None
+            }
+        }
+    };
+
+    // Summarizer shares the run's Client. The Compactor only fires
+    // summarization when est_tokens > config.summarize_above_tokens
+    // (default 120k), so most short runs never call it.
+    let summarizer: Option<Arc<dyn Summarizer>> =
+        Some(Arc::new(LlmSummarizer::new(client.clone(), model.clone())));
 
     let outcome = run_task(RunInputs {
         task: task.to_string(),
@@ -326,6 +420,8 @@ async fn cmd_do(
         policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
         allow_shell,
         allow_network,
+        memory,
+        summarizer,
     })
     .await
     .context("agent run")?;
@@ -391,7 +487,7 @@ async fn cmd_resume_or_fork(
     let cache = open_repo_cache(&repo_root)?;
     // Resume/Fork don't expose --allow-network yet; hardcode off until
     // we have a use case for resuming with new privileges.
-    let router = Arc::new(build_router(allow_shell, false, Some(cache)));
+    let router = Arc::new(build_router(allow_shell, false, None, Some(cache)));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -413,6 +509,8 @@ async fn cmd_resume_or_fork(
         policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
         allow_shell,
         allow_network: false,
+        memory: None,
+        summarizer: None,
     })
     .await
     .context("agent run (continuation)")?;
@@ -468,7 +566,7 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
     );
 
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(false, false, Some(cache)));
+    let router = Arc::new(build_router(false, false, None, Some(cache)));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -490,6 +588,8 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
         allow_shell: false,
         allow_network: false,
+        memory: None,
+        summarizer: None,
     })
     .await
     .context("replay run")?;
@@ -509,6 +609,75 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         );
     }
     Ok(())
+}
+
+async fn cmd_memory(cli: &Cli, sub: &MemoryCmd) -> Result<()> {
+    use forge_core::episodes::Memory as MemBundle;
+    let cfg = load_config(cli)?;
+    let repo_root = match sub.repo() {
+        Some(p) => p,
+        None => std::env::current_dir().context("getting cwd")?,
+    };
+    let mem: MemBundle =
+        build_memory(&repo_root, &cfg.model.backend_url).context("opening memory")?;
+    match sub {
+        MemoryCmd::List { .. } => {
+            let eps = mem.store.list_all()?;
+            println!("episodes: {}", eps.len());
+            for e in eps {
+                let outcome = if e.success { "✓" } else { "✗" };
+                println!(
+                    "{} [{}] {} ({} iters, {} tools) — {}",
+                    outcome,
+                    chrono::DateTime::from_timestamp(e.created_at, 0)
+                        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| e.created_at.to_string()),
+                    e.run_id,
+                    e.iterations,
+                    e.tool_calls,
+                    one_line(&e.task, 80),
+                );
+            }
+        }
+        MemoryCmd::Search { query, top, .. } => {
+            let q = mem.embedder.embed(query).await.context("embedding query")?;
+            let hits = mem
+                .store
+                .search_similar(&q, mem.embedder.model_id(), *top, 0.0)?;
+            println!("hits: {}", hits.len());
+            for (e, score) in hits {
+                println!("{:.3}  {}  {}", score, e.run_id, one_line(&e.task, 80));
+            }
+        }
+        MemoryCmd::Forget { run_id, .. } => {
+            let removed = mem.store.forget(run_id)?;
+            if removed {
+                println!("removed episode: {run_id}");
+            } else {
+                println!("no episode with run_id: {run_id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+impl MemoryCmd {
+    fn repo(&self) -> Option<PathBuf> {
+        match self {
+            Self::List { repo } | Self::Search { repo, .. } | Self::Forget { repo, .. } => {
+                repo.clone()
+            }
+        }
+    }
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > max {
+        format!("{}…", &collapsed[..max])
+    } else {
+        collapsed
+    }
 }
 
 /// `forge selftest`: spin up a temp repo, drive `run_task` with a scripted
@@ -583,7 +752,7 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     // In-memory store + cache so we can inspect hit/miss stats locally.
     let store = Arc::new(SqliteStore::in_memory().context("opening in-memory store")?);
     let cache: Arc<dyn ToolCache> = Arc::new(SqliteCache::new(store));
-    let router = Arc::new(build_router(false, false, Some(cache.clone())));
+    let router = Arc::new(build_router(false, false, None, Some(cache.clone())));
 
     let outcome = run_task(RunInputs {
         task: "add greet that returns hello, world to src/lib.rs".into(),
@@ -600,6 +769,8 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
         policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
         allow_shell: false,
         allow_network: false,
+        memory: None,
+        summarizer: None,
     })
     .await
     .context("agent run")?;
@@ -711,6 +882,8 @@ async fn run(cli: Cli) -> Result<()> {
             task,
             allow_shell,
             allow_network,
+            no_memory,
+            sandbox,
             quiet,
             repo,
         } => {
@@ -719,6 +892,8 @@ async fn run(cli: Cli) -> Result<()> {
                 task,
                 *allow_shell,
                 *allow_network,
+                *no_memory,
+                sandbox.as_deref(),
                 *quiet,
                 repo.clone(),
             )
@@ -769,6 +944,9 @@ async fn run(cli: Cli) -> Result<()> {
                 "fork",
             )
             .await?;
+        }
+        Command::Memory(sub) => {
+            cmd_memory(&cli, sub).await?;
         }
         Command::Config(ConfigCmd::Show) => {
             let cfg = load_config(&cli)?;

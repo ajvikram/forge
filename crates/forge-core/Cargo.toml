@@ -15,6 +15,7 @@ forge-types = { workspace = true }
 forge-llm = { workspace = true }
 forge-tools = { workspace = true }
 forge-pe = { workspace = true }
+forge-store = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

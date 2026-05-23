@@ -2,6 +2,7 @@
 
 pub mod checkpoint;
 pub mod compact;
+pub mod episodes;
 pub mod hw;
 pub mod init;
 pub mod mode;
@@ -15,7 +16,9 @@ pub use checkpoint::{
     list_iters, load_checkpoint, restore_files, BudgetState, Checkpoint, CheckpointError,
     CheckpointManager, HARNESS_VERSION,
 };
-pub use compact::{estimate_tokens, Compaction, CompactionConfig, Compactor};
+pub use compact::{
+    estimate_tokens, Compaction, CompactionConfig, Compactor, LlmSummarizer, Summarizer,
+};
 pub use render::{QuietRenderer, Renderer, StdoutRenderer};
 pub use router::ToolRouter;
 pub use run::{run_task, RunError, RunOutcome};

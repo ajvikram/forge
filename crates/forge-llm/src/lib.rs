@@ -1,10 +1,12 @@
 //! LLM client abstraction + Ollama HTTP implementation.
 
+pub mod embed;
 pub mod mock;
 mod ollama;
 pub mod shim;
 mod types;
 
+pub use embed::{Embedder, MockEmbedder, OllamaEmbedder};
 pub use mock::ScriptedClient;
 pub use ollama::OllamaClient;
 pub use shim::extract_inline_tool_calls;

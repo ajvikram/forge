@@ -18,10 +18,12 @@
 //! pipeline yet — first prove Pin + Dedup carries real long tasks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use forge_llm::{ChatMessage, Role};
+use forge_llm::{ChatMessage, ChatRequest, Client, Role};
 
 /// Stub written into the `content` of older duplicate `tool_result`s. The
 /// LLM sees this and learns "the answer is the next time this same call
@@ -39,6 +41,11 @@ pub struct CompactionConfig {
     /// When true, replace older duplicate `tool_result` contents with
     /// [`DEDUP_STUB`].
     pub dedup_tool_results: bool,
+    /// When `Some`, the async [`Compactor::compact_with_summarizer`] path
+    /// will collapse the middle range of `history` into one summary
+    /// message once estimated tokens stay above this threshold after
+    /// Pin+Dedup. `None` disables LLM summarization (Pin+Dedup only).
+    pub summarize_above_tokens: Option<usize>,
 }
 
 impl Default for CompactionConfig {
@@ -47,6 +54,8 @@ impl Default for CompactionConfig {
             keep_first: 2,
             keep_last: 4,
             dedup_tool_results: true,
+            // 60% of the M0 default `max_tokens_per_task` (200_000).
+            summarize_above_tokens: Some(120_000),
         }
     }
 }
@@ -59,11 +68,81 @@ pub struct Compaction {
     pub after_tokens: usize,
     /// Number of `tool_result` messages whose content got stubbed.
     pub deduped_messages: usize,
+    /// Number of messages dropped by the LLM-summary pass (replaced by 1
+    /// summary message).
+    pub summarized_messages: usize,
 }
 
 impl Compaction {
     pub fn fired(&self) -> bool {
-        self.deduped_messages > 0 || self.after_tokens < self.before_tokens
+        self.deduped_messages > 0
+            || self.summarized_messages > 0
+            || self.after_tokens < self.before_tokens
+    }
+}
+
+/// LLM-backed compaction step. Implementors take a slice of dropped
+/// messages and return a one-paragraph summary that will replace them.
+/// Failure is non-fatal — the caller falls back to Pin+Dedup output.
+#[async_trait]
+pub trait Summarizer: Send + Sync {
+    async fn summarize(&self, messages: &[ChatMessage]) -> anyhow::Result<String>;
+}
+
+/// Production summarizer: reuses the run's [`Client`] with a small prompt
+/// telling it to compress an agent conversation into 2–4 sentences.
+pub struct LlmSummarizer {
+    client: Arc<dyn Client>,
+    model: String,
+}
+
+impl LlmSummarizer {
+    pub fn new(client: Arc<dyn Client>, model: impl Into<String>) -> Self {
+        Self {
+            client,
+            model: model.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Summarizer for LlmSummarizer {
+    async fn summarize(&self, msgs: &[ChatMessage]) -> anyhow::Result<String> {
+        let mut transcript = String::new();
+        for m in msgs {
+            let role = match m.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let content: String = m.content.chars().take(500).collect();
+            transcript.push_str(&format!("[{role}] {content}\n"));
+            for tc in &m.tool_calls {
+                transcript.push_str(&format!("  → call: {}({})\n", tc.name, tc.args));
+            }
+        }
+        let req = ChatRequest {
+            model: self.model.clone(),
+            messages: vec![
+                ChatMessage::system(
+                    "You compress agent conversations. Reply with 2–4 sentences: \
+                     what was learned about the code, what files were changed, what \
+                     decisions were made. Skip fine details — they're recoverable \
+                     via fs.read. No preamble; just the summary.",
+                ),
+                ChatMessage::user(format!("Summarize:\n\n{transcript}")),
+            ],
+            tools: vec![],
+            temperature: Some(0.0),
+            seed: Some(1),
+        };
+        let resp = self
+            .client
+            .complete(req)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        Ok(resp.content.trim().to_string())
     }
 }
 
@@ -107,7 +186,68 @@ impl Compactor {
             before_tokens,
             after_tokens: estimate_tokens(history),
             deduped_messages: deduped,
+            summarized_messages: 0,
         }
+    }
+
+    /// Same as [`Self::compact`], plus an LLM-summary pass at the end if
+    /// the token estimate still exceeds `config.summarize_above_tokens`.
+    /// The summary replaces the middle (un-pinned) span of `history` with
+    /// a single `Role::System` message.
+    pub async fn compact_with_summarizer(
+        &self,
+        history: &mut Vec<ChatMessage>,
+        summarizer: &dyn Summarizer,
+    ) -> Compaction {
+        let mut r = self.compact(history.as_mut_slice());
+
+        let Some(threshold) = self.config.summarize_above_tokens else {
+            return r;
+        };
+        if r.after_tokens <= threshold {
+            return r;
+        }
+
+        let pinned_first = self.config.keep_first.min(history.len());
+        let pinned_last_start = history.len().saturating_sub(self.config.keep_last);
+        if pinned_last_start <= pinned_first + 1 {
+            // Nothing usefully in the middle.
+            return r;
+        }
+
+        // Slide the kept-tail boundary forward so we don't strand a
+        // tool_result whose tool_call is in the dropped span.
+        let mut safe_start = pinned_last_start;
+        while safe_start < history.len() && history[safe_start].role == Role::Tool {
+            safe_start += 1;
+        }
+        if safe_start <= pinned_first + 1 || safe_start >= history.len() {
+            return r;
+        }
+        let drop_range = pinned_first..safe_start;
+        let dropped: Vec<ChatMessage> = history[drop_range.clone()].to_vec();
+        if dropped.is_empty() {
+            return r;
+        }
+
+        let summary_text = match summarizer.summarize(&dropped).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(err = %e, "summarizer failed; falling back to Pin+Dedup only");
+                return r;
+            }
+        };
+
+        let n = dropped.len();
+        let replacement = ChatMessage::system(format!(
+            "## Compacted earlier turns ({n} messages)\n{summary_text}"
+        ));
+        history.splice(drop_range, std::iter::once(replacement));
+
+        r.summarized_messages = n;
+        r.after_messages = history.len();
+        r.after_tokens = estimate_tokens(history);
+        r
     }
 }
 
@@ -294,6 +434,7 @@ mod tests {
             keep_first: 4, // pins through "first" tool_result
             keep_last: 0,
             dedup_tool_results: true,
+            summarize_above_tokens: None,
         };
         let comp = Compactor::new(cfg);
         comp.compact(&mut h);
@@ -321,6 +462,7 @@ mod tests {
             keep_first: 0,
             keep_last: 4,
             dedup_tool_results: true,
+            summarize_above_tokens: None,
         };
         let comp = Compactor::new(cfg);
         let r = comp.compact(&mut h);
@@ -359,6 +501,61 @@ mod tests {
         );
     }
 
+    struct MockSummarizer(&'static str);
+    #[async_trait]
+    impl Summarizer for MockSummarizer {
+        async fn summarize(&self, _: &[ChatMessage]) -> anyhow::Result<String> {
+            Ok(self.0.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn summarizer_collapses_middle_when_over_threshold() {
+        let mut h = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        // Stuff a big middle to push tokens past the threshold.
+        for i in 0..30 {
+            h.push(ChatMessage::assistant(format!("step {i} of a long run")));
+        }
+        h.push(ChatMessage::assistant("DONE"));
+        let cfg = CompactionConfig {
+            keep_first: 2,
+            keep_last: 1,
+            dedup_tool_results: true,
+            summarize_above_tokens: Some(10),
+        };
+        let c = Compactor::new(cfg);
+        let r = c
+            .compact_with_summarizer(&mut h, &MockSummarizer("agent explored and finished"))
+            .await;
+        assert!(r.summarized_messages > 0);
+        // Pinned bookends preserved.
+        assert_eq!(h[0].content, "sys");
+        assert_eq!(h[1].content, "task");
+        assert!(h[2].content.contains("Compacted earlier turns"));
+        assert!(h[2].content.contains("agent explored"));
+        assert_eq!(h.last().unwrap().content, "DONE");
+    }
+
+    #[tokio::test]
+    async fn summarizer_skipped_when_under_threshold() {
+        let mut h = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant("DONE"),
+        ];
+        let cfg = CompactionConfig {
+            keep_first: 2,
+            keep_last: 1,
+            dedup_tool_results: true,
+            summarize_above_tokens: Some(10_000),
+        };
+        let c = Compactor::new(cfg);
+        let r = c
+            .compact_with_summarizer(&mut h, &MockSummarizer("never called"))
+            .await;
+        assert_eq!(r.summarized_messages, 0);
+    }
+
     #[test]
     fn dedup_off_means_no_changes() {
         let mut h = long_history();
@@ -366,6 +563,7 @@ mod tests {
             keep_first: 2,
             keep_last: 4,
             dedup_tool_results: false,
+            summarize_above_tokens: None,
         };
         let comp = Compactor::new(cfg);
         let r = comp.compact(&mut h);

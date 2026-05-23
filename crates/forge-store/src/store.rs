@@ -12,7 +12,7 @@ use thiserror::Error;
 use tracing::debug;
 
 /// Bump when a migration is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -118,6 +118,31 @@ fn apply_migration(tx: &rusqlite::Transaction, version: i64) -> Result<(), Store
                     hits       INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX idx_tool_cache_created_at ON tool_cache (created_at);
+                "#,
+            )?;
+            Ok(())
+        }
+        2 => {
+            tx.execute_batch(
+                r#"
+                CREATE TABLE episodes (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id          TEXT    NOT NULL UNIQUE,
+                    task            TEXT    NOT NULL,
+                    summary         TEXT    NOT NULL,
+                    embedding       BLOB    NOT NULL,
+                    embedding_model TEXT    NOT NULL,
+                    files_touched   TEXT    NOT NULL,
+                    success         INTEGER NOT NULL,
+                    iterations      INTEGER NOT NULL,
+                    tool_calls      INTEGER NOT NULL,
+                    model           TEXT    NOT NULL,
+                    harness_version TEXT    NOT NULL,
+                    created_at      INTEGER NOT NULL
+                );
+                CREATE INDEX idx_episodes_created_at ON episodes (created_at);
+                CREATE INDEX idx_episodes_success ON episodes (success);
+                CREATE INDEX idx_episodes_embedding_model ON episodes (embedding_model);
                 "#,
             )?;
             Ok(())

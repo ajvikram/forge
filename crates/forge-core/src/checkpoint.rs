@@ -94,6 +94,17 @@ impl CheckpointManager {
         })
     }
 
+    /// Snapshot of files the agent has written this run. Relative to
+    /// `repo_root`. Used by episodic memory to record `files_touched`.
+    pub fn written_files(&self) -> Vec<PathBuf> {
+        self.written
+            .lock()
+            .expect("checkpoint mutex poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// Reload tracked write set from a checkpoint we're resuming. Without
     /// this, a resumed run would save tar.zst files missing files the
     /// original run wrote earlier than the resumed iter.

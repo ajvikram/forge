@@ -40,6 +40,40 @@ struct ExecArgs {
 pub struct ShellExec {
     pub allow_arbitrary: bool,
     pub allowlist: &'static [&'static str],
+    /// Optional container sandbox. When `Some`, every `shell.exec` call is
+    /// wrapped in `<runtime> run --rm -v <repo>:/work -w /work
+    /// --network=none <image> <cmd> <args>`. The agent never sees the
+    /// wrapping — it just calls shell.exec as normal.
+    pub sandbox: Option<SandboxConfig>,
+}
+
+/// Container-sandbox config. See [`ShellExec::sandbox`].
+#[derive(Debug, Clone)]
+pub struct SandboxConfig {
+    /// Container runtime binary name. `docker` or `podman`.
+    pub runtime: String,
+    /// Container image (with tag).
+    pub image: String,
+    /// True → pass `--network=none` so the sandboxed command can't reach
+    /// the network even when the host is online. Default true.
+    pub network_disabled: bool,
+}
+
+impl SandboxConfig {
+    pub fn new(image: impl Into<String>) -> Self {
+        let runtime = if which::which("docker").is_ok() {
+            "docker".to_string()
+        } else if which::which("podman").is_ok() {
+            "podman".to_string()
+        } else {
+            "docker".to_string() // fall through; invoke will fail with a clear IO error
+        };
+        Self {
+            runtime,
+            image: image.into(),
+            network_disabled: true,
+        }
+    }
 }
 
 impl Default for ShellExec {
@@ -47,6 +81,7 @@ impl Default for ShellExec {
         Self {
             allow_arbitrary: false,
             allowlist: M0_ALLOWLIST,
+            sandbox: None,
         }
     }
 }
@@ -56,7 +91,13 @@ impl ShellExec {
         Self {
             allow_arbitrary: true,
             allowlist: M0_ALLOWLIST,
+            sandbox: None,
         }
+    }
+
+    pub fn with_sandbox(mut self, sandbox: SandboxConfig) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 }
 
@@ -90,10 +131,28 @@ impl Tool for ShellExec {
             .timeout_s
             .unwrap_or(DEFAULT_TIMEOUT_S)
             .clamp(1, MAX_TIMEOUT_S);
-        let mut command = Command::new(&args.cmd);
+        let mut command = match &self.sandbox {
+            None => {
+                let mut c = Command::new(&args.cmd);
+                c.args(&args.args).current_dir(&cwd);
+                c
+            }
+            Some(sb) => {
+                let mut c = Command::new(&sb.runtime);
+                c.arg("run").arg("--rm");
+                if sb.network_disabled {
+                    c.arg("--network=none");
+                }
+                let mount = format!("{}:/work", ctx.repo_root.display());
+                c.arg("-v").arg(&mount).arg("-w").arg("/work");
+                c.arg(&sb.image);
+                c.arg(&args.cmd).args(&args.args);
+                // Run on the host's cwd. We don't pass --cwd into the
+                // container since the WORKDIR mount handles it.
+                c
+            }
+        };
         command
-            .args(&args.args)
-            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -253,6 +312,36 @@ mod tests {
         match err {
             ToolError::Timeout { seconds, .. } => assert_eq!(seconds, 1),
             other => panic!("expected timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_config_prefers_docker_or_podman() {
+        // Smoke: doesn't panic when neither runtime is installed (falls
+        // through to "docker" which would error at spawn-time only).
+        let c = SandboxConfig::new("python:3.12-slim");
+        assert!(c.runtime == "docker" || c.runtime == "podman");
+        assert_eq!(c.image, "python:3.12-slim");
+        assert!(c.network_disabled);
+    }
+
+    #[tokio::test]
+    async fn sandbox_wraps_command_when_runtime_missing_fails_cleanly() {
+        let (_d, c) = ctx();
+        let sb = SandboxConfig {
+            runtime: "docker-nonexistent-binary-xyz".into(),
+            image: "alpine".into(),
+            network_disabled: true,
+        };
+        let exec = ShellExec::allowing_arbitrary().with_sandbox(sb);
+        // Spawning a nonexistent runtime errors out at the IO layer.
+        let err = exec
+            .invoke(json!({"cmd": "echo", "args": ["hi"]}), &c)
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::Io { tool, .. } => assert_eq!(tool, "shell.exec"),
+            other => panic!("expected Io, got {other:?}"),
         }
     }
 

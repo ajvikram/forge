@@ -74,6 +74,19 @@ pub enum TranscriptEvent {
         after_tokens: usize,
         deduped_messages: usize,
     },
+    /// Episodic memory retrieved one or more similar past runs and
+    /// prepended them to the system prompt. `count` is the number of
+    /// episodes injected; `chars` is the size of the injected block.
+    MemoryRetrieved {
+        count: usize,
+        chars: usize,
+        top_score: f32,
+    },
+    /// A new episode was persisted at the end of the run.
+    MemoryRecorded {
+        run_id: String,
+        embedding_model: String,
+    },
     /// A Policy returned a non-Allow verdict. `phase` ∈ {"pre","post","final"};
     /// `severity` ∈ {"warn","block"}; `policy` is the policy's name. When
     /// severity is "block" at phase "final", the run exits with

@@ -1,79 +1,193 @@
 # Forge
 
-Lite local-first agentic coding platform built in Rust.
+> Local-first, agent-driven coding harness. Drives a local LLM (Ollama) through
+> a deterministic agent loop, with persistent memory, structural code awareness,
+> a hard policy boundary around every tool call, and bit-identical replay.
 
-**Status:** M0 + M1 + M2 code-complete. Live dogfood green on the M2 stack (full Policy Enforcer, real test/lint adapters, all 4 PE policies enforcing) against qwen2.5-coder:32b-instruct-q5_K_M.
+**Status:** v0.1.0, code-complete through M3 + memory/sandbox/summarization
+extensions. Live-verified end-to-end against `qwen2.5-coder:32b-instruct-q5_K_M`.
 
-## Documents
-
-- [SPEC.md](SPEC.md) — full project spec
-- [M0-PLAN.md](M0-PLAN.md) — M0 ticket plan (closed)
-- [M0-DOGFOOD.md](M0-DOGFOOD.md) — exit-criterion harness + live numbers
-- [M1-PLAN.md](M1-PLAN.md) — M1 ticket plan (closed)
-- [M2-PLAN.md](M2-PLAN.md) — M2 ticket plan (closed)
-
-## Requirements
-
-- Rust stable (1.80+)
-- [Ollama](https://ollama.com) running locally (only required for `forge do` against a real model; `forge selftest` works offline)
-- `ripgrep` for the `fs.grep` tool
-
-## Build + verify
-
-```bash
-cargo build --workspace
-cargo test --workspace
-cargo run -p forge-cli -- selftest     # end-to-end loop with a scripted LLM
+```
+$ forge do "add a function called greet that returns 'hello, world' in src/lib.rs"
+── mode: Impl ──
+  → fs.read(path="src/lib.rs")          ✓ fs.read (1 ms)
+  → fs.write(path="src/lib.rs", …)      ✓ fs.write (1 ms)
+  → test.run(filter=greet)              ✓ test.run (820 ms)
+done: done
+run dir: .forge/runs/20260523T230507Z-6sfjth
 ```
 
-## Layout
+---
+
+## Why Forge
+
+The harness is the part you keep when you swap the model. Forge invests in
+the loop, the policy boundary, the cache, and the replay path so the model
+stays cheap to swap.
+
+- **Local-first.** Default backend is Ollama; no API keys; SQLite for state.
+- **Capable.** 12+ tools across filesystem, code, tests, linters, web. Plus
+  episodic memory, checkpoints, compaction, replay.
+- **Auditable.** Every tool call (and every policy verdict) lands in
+  `transcript.jsonl`. `forge replay` reproduces past runs byte-identically
+  without burning model time.
+- **Boundary-enforcing.** Four runtime policies — syntax-on-disk, test-first
+  invariant, shell allowlist, network gate — wrap every tool dispatch.
+- **Gets faster the more you use it.** Content-addressed tool cache for
+  repeated `fs.read`/`fs.list`. Workspace-fingerprinted test cache. Episodic
+  memory surfaces relevant past runs in the next prompt.
+
+---
+
+## Features at a glance
+
+| Capability | Mechanism |
+|---|---|
+| Agent loop | Streaming LLM ↔ tool dispatch ↔ DONE detection, budgets, Ctrl-C drain |
+| **Memory** | Content-addressed tool cache + per-run checkpoints + episodic memory (embeddings) |
+| **Compaction** | Pin (keep system + recent) + Dedup (collapse repeat tool results) + LLM summarization for very long runs |
+| **Replay** | `forge replay <run_id>` reconstructs a past run from its transcript with a scripted LLM and the memo cache |
+| **Policies** | PE1 syntax-on-disk · PE2 test-first · PE3 shell allowlist · PE4 network boundary |
+| **Languages** | Tests: Rust (nextest), Python (pytest), Go, Java (Maven), Kotlin (Gradle). Lints: clippy/fmt, ruff, gofmt + golangci-lint. AST: Rust, Python (tree-sitter) |
+| **Network** | `web.search` (DuckDuckGo HTML) + `web.fetch` (HTTP GET, HTML→text). Off by default; PE4 gates both |
+| **Sandboxing** | `--sandbox <image>` wraps every `shell.exec` in `docker/podman run --network=none -v repo:/work` |
+| **Mode pipeline** | Spec → Architect → Impl → Verify (Verify is read-only) |
+| **Tool catalog** | Auditable via `forge config show`; expanded only via `--allow-shell`/`--allow-network` |
+
+---
+
+## Architecture and design
+
+```
+                                       ┌─────────────┐
+                                       │ forge-cli   │  argparse, command dispatch
+                                       └──────┬──────┘
+                                              ▼
+                ┌──────────────────────  forge-core  ──────────────────────┐
+                │                                                          │
+   StdoutRenderer                Agent loop (run.rs)                 Transcript
+   QuietRenderer       ┌─────────────────────────────────────┐       (jsonl + diff)
+                       │  iter:  compact → stream LLM →      │
+   Compactor + ◄───────┤         shim → PE pre → invoke →    ├─────► CheckpointManager
+   LlmSummarizer       │         PE post → checkpoint        │       (per-iter snapshot)
+                       └─────────────┬───────────────────────┘
+                                     │
+   ┌────────┐    ┌────────┐    ┌─────▼─────┐    ┌────────┐    ┌──────────┐
+   │ Mode   │    │ Policy │    │ ToolRouter│    │ Memory │    │ Embedder │
+   │ engine │    │ engine │    │ + MemoTool│    │ store  │    │ (Ollama) │
+   └────────┘    └───┬────┘    └─────┬─────┘    └────┬───┘    └──────────┘
+                     │               │               │
+            ┌────────┴──────┐  ┌─────┴───────┐  ┌────┴──────────────┐
+            │  forge-pe     │  │ forge-tools │  │   forge-store     │
+            │  PE1–PE4      │  │ fs/code/    │  │  SQLite           │
+            └───────────────┘  │ test/lint/  │  │ tool_cache        │
+                               │ shell/web   │  │ episodes (v2)     │
+                               └─────────────┘  └───────────────────┘
+                                       │
+                                  forge-ast (tree-sitter)
+                                  forge-llm (Ollama client + shim)
+                                  forge-types (Config, errors)
+```
+
+### Crate map
 
 ```
 crates/
-  forge-types/   shared types, errors, config
-  forge-llm/     Client trait + Ollama impl + ScriptedClient + tool-call shim
-  forge-tools/   Tool trait + built-in tools (fs, shell, code, test, lint, web)
-  forge-store/   SQLite cache + MemoTool wrapper
-  forge-ast/     tree-sitter parsing + outline + syntax validation
-  forge-pe/      Policy Enforcer: PE1 (syntax-on-disk), PE2 (test-first),
-                 PE3 (shell allowlist), PE4 (network boundary)
-  forge-core/    agent loop, mode engine, tool router, transcript,
-                 compaction, checkpoint, replay, render
-  forge-cli/     `forge` binary entry point
+  forge-types    shared types, errors, layered TOML config
+  forge-llm      Client trait, OllamaClient, streaming, tool-call shim,
+                 Embedder trait + OllamaEmbedder, ScriptedClient (replay)
+  forge-tools    Tool trait + fs.*, shell.exec, code.outline, test.run,
+                 lint.run, web.{search,fetch}; sandbox config
+  forge-store    SQLite store (v2 schema): tool_cache, episodes,
+                 MemoTool wrapper, EpisodeStore
+  forge-ast      tree-sitter parse + outline + syntax validate (Rust, Python)
+  forge-pe       Policy trait, PolicyEngine, four concrete policies
+  forge-core     Agent loop (run_task), mode engine, compaction,
+                 checkpoint, episodic memory, replay, transcript, render
+  forge-cli      `forge` binary: argparse, command dispatch, subcommands
 ```
 
-## Tool surface (M2)
+### Design tenets
 
-The agent advertises exactly these tools to the LLM by default (see `forge-tools::DEFAULT_ENABLED_TOOLS`):
+1. **Default deny.** Shell uses an allowlist. Network is off. Browser tools
+   aren't even registered. Every escape requires a flag.
+2. **Auditability over inference.** Every decision lands in the transcript
+   with a stable schema so `forge replay` can verify the harness against
+   itself.
+3. **Trait at every seam.** `Client`, `Tool`, `Policy`, `Renderer`,
+   `Embedder`, `EpisodeStore`, `ToolCache`, `Summarizer`, `Fetcher`,
+   `SearchProvider`. Swapping a backend is one impl, not a rewrite.
+4. **Content-addressed everything.** Tool memoization keys on input file
+   fingerprints. Test memoization keys on the source-tree fingerprint.
+   Episode embeddings use the model id so embedder swaps stay safe.
+5. **Tests measure the harness, not the model.** `forge selftest` drives
+   the full loop with a ScriptedClient — no Ollama needed. `forge replay`
+   re-derives past runs to catch regressions.
 
-- `fs.read`, `fs.list`, `fs.grep`, `fs.write`
-- `code.outline` — tree-sitter–backed symbol outline (Rust + Python)
-- `test.run` — cargo-nextest / cargo-test / pytest / go test, with workspace-fingerprint memoization
-- `lint.run` — clippy + rustfmt / ruff / gofmt + golangci-lint
-- `shell.exec` (M0 allowlist: `cargo`, `ls`, `pwd`, `git`, `cat`, `echo`; arbitrary commands need `--allow-shell`)
+---
 
-**Opt-in via `--allow-network`:**
-
-- `web.search` — DuckDuckGo HTML scraper. Off by default; PE4 blocks it at runtime when the flag is absent.
-
-**Still forbidden in M2** (`forge-tools::M0_FORBIDDEN_TOOLS`): `web.fetch`, `browser.*`. Never registered.
-
-## Policy Enforcer
-
-Four policies run around every tool dispatch:
-
-- **PE1 syntax-on-disk** — after every `fs.write`, re-parse the file from disk; broken syntax blocks the run.
-- **PE2 test-first** — in a test-bearing repo, every `fs.write` to a source file must be followed by a passing `test.run` within 3 iterations.
-- **PE3 shell allowlist** — defense-in-depth before `shell.exec`. `--allow-shell` overrides.
-- **PE4 network boundary** — every tool with `Permissions::network = true` is blocked unless `--allow-network`.
-
-Violations land in the transcript as `policy_violation` events.
-
-## Useful commands
+## Quick start
 
 ```bash
-forge init                        # write ~/.forge/config.toml from a hardware probe
-forge config show                 # show effective config + registered tools
-forge selftest                    # offline end-to-end smoke (no Ollama needed)
-forge do "<task>" --repo <PATH>   # run the agent loop against a project
+# Prerequisites
+brew install ollama ripgrep    # macOS  (apt install ollama ripgrep on Linux)
+ollama serve &
+ollama pull qwen2.5-coder:32b-instruct-q5_K_M    # ~22 GB
+ollama pull nomic-embed-text                      # ~270 MB, for memory
+
+# Build + install
+git clone <repo> forge && cd forge
+cargo install --path crates/forge-cli       # → ~/.cargo/bin/forge
+
+# Verify
+forge --version                              # forge 0.1.0
+forge selftest                               # no Ollama needed
+forge init                                   # writes ~/.forge/config.toml
+
+# Run on a project
+cd <your project>
+forge do "add a doc comment to greet()"
 ```
+
+See [USER-GUIDE.md](USER-GUIDE.md) for a worked walkthrough of every
+subcommand, including memory, resume/fork, replay, sandbox, and policy
+overrides.
+
+---
+
+## Build, test, gate
+
+```bash
+cargo build --workspace
+cargo test --workspace                            # 217+ unit tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+forge selftest                                    # full agent loop, offline
+scripts/replay-corpus.sh                          # replays the recorded runs
+```
+
+To exercise the live model:
+
+```bash
+scripts/m0-dogfood.sh                             # one cold dogfood run
+FORGE_OLLAMA_MODEL=qwen2.5-coder:7b scripts/m0-dogfood.sh   # smaller model
+```
+
+---
+
+## Documents
+
+- [SPEC.md](SPEC.md) — full project spec (architecture + capability surface)
+- [M0-PLAN.md](M0-PLAN.md) — M0 skeleton (closed)
+- [M1-PLAN.md](M1-PLAN.md) — M1 capabilities (closed)
+- [M2-PLAN.md](M2-PLAN.md) — M2 PE + adapters (closed)
+- [M3-PLAN.md](M3-PLAN.md) — M3 web.fetch + JVM (closed)
+- [M0-DOGFOOD.md](M0-DOGFOOD.md) — exit criterion + live numbers
+- [CHANGELOG.md](CHANGELOG.md) — what shipped where
+- [USER-GUIDE.md](USER-GUIDE.md) — end-user reference
+
+---
+
+## License
+
+Apache-2.0.

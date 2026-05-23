@@ -30,7 +30,8 @@ use forge_tools::{Ctx, ToolError};
 use forge_types::Config;
 
 use crate::checkpoint::{BudgetState, Checkpoint, CheckpointError, CheckpointManager};
-use crate::compact::Compactor;
+use crate::compact::{Compactor, Summarizer};
+use crate::episodes::{build_context, Memory};
 use crate::mode::{render_prompt, stub_modes, ExitCondition, Mode, ModeError, ModeMachine};
 use crate::render::Renderer;
 use crate::router::ToolRouter;
@@ -56,6 +57,10 @@ pub struct RunOutcome {
     pub iterations: u32,
     pub tool_calls: u32,
     pub reason: ExitReason,
+    /// One-line summary derived from the final assistant message. Empty
+    /// when the run ended before any assistant content arrived. Used by
+    /// episodic memory at the next run.
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +135,16 @@ pub struct RunInputs {
     pub allow_shell: bool,
     /// User opted into network-touching tools (`--allow-network`).
     pub allow_network: bool,
+    /// Episodic memory hooks. When present, the agent loop retrieves
+    /// relevant past episodes before iter 1 and records this run as an
+    /// episode after the loop exits. `None` disables both — same effect
+    /// as `--no-memory`.
+    pub memory: Option<Memory>,
+    /// LLM-backed summarizer. When present alongside a `Compactor`, the
+    /// agent loop uses the async compact path: Pin + Dedup first, then if
+    /// tokens are still above `Compactor.config.summarize_above_tokens`,
+    /// collapse the middle into one summary message.
+    pub summarizer: Option<Arc<dyn Summarizer>>,
 }
 
 pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
@@ -148,6 +163,8 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         policy_engine,
         allow_shell,
         allow_network,
+        memory,
+        summarizer,
     } = inputs;
 
     let transcript = Transcript::create(&runs_root)?;
@@ -174,6 +191,25 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         ckpt.prime_written(c.written_files.iter().cloned());
     }
 
+    // Episodic memory: retrieve relevant past episodes before iter 1 so
+    // the agent sees them in its system prompt.
+    let memory_prefix = if let Some(ref mem) = memory {
+        let r = build_context(mem.store.as_ref(), mem.embedder.as_ref(), &task).await;
+        if let Some(ref p) = r.prefix {
+            let top_score = r.retrieved.first().map(|_e| 0.0_f32).unwrap_or(0.0);
+            // top_score available from search_similar but build_context drops
+            // it; cheap to plumb later — leave 0.0 for now to avoid churn.
+            transcript.log(&TranscriptEvent::MemoryRetrieved {
+                count: r.retrieved.len(),
+                chars: p.chars().count(),
+                top_score,
+            })?;
+        }
+        r.prefix
+    } else {
+        None
+    };
+
     let outcome = run_inner(
         &task,
         &model,
@@ -191,6 +227,8 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         policy_engine.as_deref(),
         allow_shell,
         allow_network,
+        memory_prefix.as_deref(),
+        summarizer.as_deref(),
     )
     .await;
 
@@ -223,11 +261,90 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         iterations: 0,
         tool_calls: 0,
         reason: reason.clone(),
+        summary: String::new(),
     });
     final_outcome.reason = reason.clone();
     final_outcome.run_dir = transcript.run_dir().to_path_buf();
+
+    // Episodic memory: persist this run as an episode (best-effort).
+    if let Some(ref mem) = memory {
+        let run_id = transcript
+            .run_dir()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let files = ckpt.written_files();
+        let success = final_outcome.reason.is_success();
+        let summary = final_outcome.summary.clone();
+        // Inline async block — record_episode is async + best-effort.
+        let model_name = model.clone();
+        record_episode_with_summary(
+            mem,
+            &run_id,
+            &task,
+            &summary,
+            &model_name,
+            crate::checkpoint::HARNESS_VERSION,
+            success,
+            final_outcome.iterations,
+            final_outcome.tool_calls,
+            files,
+        )
+        .await;
+        transcript.log(&TranscriptEvent::MemoryRecorded {
+            run_id: run_id.clone(),
+            embedding_model: mem.embedder.model_id().to_string(),
+        })?;
+    }
+
     renderer.on_done(reason.as_str());
     Ok(final_outcome)
+}
+
+/// Small adapter around `episodes::record_episode` that takes a
+/// pre-computed summary instead of a history slice. Avoids needing to
+/// thread `&[ChatMessage]` all the way out of `run_inner`.
+#[allow(clippy::too_many_arguments)]
+async fn record_episode_with_summary(
+    mem: &Memory,
+    run_id: &str,
+    task: &str,
+    summary: &str,
+    model: &str,
+    harness_version: &str,
+    success: bool,
+    iterations: u32,
+    tool_calls: u32,
+    files_touched: Vec<PathBuf>,
+) {
+    let embedding = match mem.embedder.embed(task).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(err = %e, "embed failed; episode not recorded");
+            return;
+        }
+    };
+    let ep = forge_store::Episode {
+        run_id: run_id.to_string(),
+        task: task.to_string(),
+        summary: summary.to_string(),
+        embedding,
+        embedding_model: mem.embedder.model_id().to_string(),
+        files_touched,
+        success,
+        iterations,
+        tool_calls,
+        model: model.to_string(),
+        harness_version: harness_version.to_string(),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    };
+    if let Err(e) = mem.store.insert(&ep) {
+        tracing::warn!(err = %e, "failed to persist episode");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,6 +365,8 @@ async fn run_inner(
     policies: Option<&PolicyEngine>,
     allow_shell: bool,
     allow_network: bool,
+    memory_prefix: Option<&str>,
+    summarizer: Option<&dyn Summarizer>,
 ) -> Result<RunOutcome, RunError> {
     let (mut history, mut iterations, mut total_tool_calls, mut total_tokens, started_at_unix_ms) =
         match resume_from {
@@ -259,11 +378,12 @@ async fn run_inner(
                 c.budgets.started_at_unix_ms,
             ),
             None => {
-                let mut h = vec![ChatMessage::system(render_prompt(
-                    &mode.prompt,
-                    task,
-                    &mode.allowed_tools,
-                ))];
+                let mut sys = render_prompt(&mode.prompt, task, &mode.allowed_tools);
+                if let Some(pref) = memory_prefix {
+                    sys.push_str("\n\n");
+                    sys.push_str(pref);
+                }
+                let mut h = vec![ChatMessage::system(sys)];
                 h.push(ChatMessage::user(task.to_string()));
                 (h, 0u32, 0u32, 0u32, now_unix_ms())
             }
@@ -304,7 +424,13 @@ async fn run_inner(
                 allow_network,
                 allow_shell,
             )?;
-            return Ok(outcome(transcript, iterations, total_tool_calls, r));
+            return Ok(outcome(
+                transcript,
+                iterations,
+                total_tool_calls,
+                r,
+                &history,
+            ));
         }
         iterations += 1;
         if iterations > max_iters_from_mode {
@@ -317,7 +443,13 @@ async fn run_inner(
                 allow_network,
                 allow_shell,
             )?;
-            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
+            return Ok(outcome(
+                transcript,
+                iterations - 1,
+                total_tool_calls,
+                r,
+                &history,
+            ));
         }
         if started.elapsed()
             >= Duration::from_secs(config.budgets.max_wallclock_minutes as u64 * 60)
@@ -331,7 +463,13 @@ async fn run_inner(
                 allow_network,
                 allow_shell,
             )?;
-            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
+            return Ok(outcome(
+                transcript,
+                iterations - 1,
+                total_tool_calls,
+                r,
+                &history,
+            ));
         }
         if total_tokens >= config.budgets.max_tokens_per_task {
             let r = check_final_policies(
@@ -343,7 +481,13 @@ async fn run_inner(
                 allow_network,
                 allow_shell,
             )?;
-            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
+            return Ok(outcome(
+                transcript,
+                iterations - 1,
+                total_tool_calls,
+                r,
+                &history,
+            ));
         }
 
         // Compact history before the LLM call so dedup/pin reshape the
@@ -351,7 +495,10 @@ async fn run_inner(
         // yet) to save the linear scan when there's no benefit.
         if let Some(c) = compactor {
             if iterations > 1 {
-                let result = c.compact(&mut history);
+                let result = match summarizer {
+                    Some(s) => c.compact_with_summarizer(&mut history, s).await,
+                    None => c.compact(&mut history[..]),
+                };
                 if result.fired() {
                     transcript.log(&TranscriptEvent::Compaction {
                         iter: iterations,
@@ -617,7 +764,13 @@ async fn run_inner(
                     allow_network,
                     allow_shell,
                 )?;
-                return Ok(outcome(transcript, iterations, total_tool_calls, r));
+                return Ok(outcome(
+                    transcript,
+                    iterations,
+                    total_tool_calls,
+                    r,
+                    &history,
+                ));
             }
         }
     }
@@ -706,12 +859,19 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn outcome(t: &Transcript, iters: u32, tool_calls: u32, reason: ExitReason) -> RunOutcome {
+fn outcome(
+    t: &Transcript,
+    iters: u32,
+    tool_calls: u32,
+    reason: ExitReason,
+    history: &[ChatMessage],
+) -> RunOutcome {
     RunOutcome {
         run_dir: t.run_dir().to_path_buf(),
         iterations: iters,
         tool_calls,
         reason,
+        summary: crate::episodes::derive_summary(history),
     }
 }
 
@@ -797,6 +957,8 @@ mod tests {
             policy_engine: None,
             allow_shell: false,
             allow_network: false,
+            memory: None,
+            summarizer: None,
         }
     }
 
