@@ -1,0 +1,375 @@
+//! Context compaction. Without it, an agent on a long task linearly grows
+//! its `history: Vec<ChatMessage>` until it blows the token budget — even
+//! when most of that history is duplicate `fs.read` results.
+//!
+//! M1 W3 ships two policies, applied in order at the top of each iteration:
+//!
+//! 1. **Pin** — pin `keep_first` messages (system + original user task) and
+//!    `keep_last` (the recent working set). Pinned messages are never
+//!    touched by other policies.
+//! 2. **Dedup** — when the same tool call (same `name` + identical `args`)
+//!    appears more than once, the *earlier* `tool_result` messages get
+//!    their content collapsed to a short stub. The structure of the
+//!    conversation (assistant + tool pairs) is preserved so the LLM
+//!    doesn't see a hole, but the bulky payload disappears.
+//!
+//! LLM-based summarization (replace a span of N messages with one summary)
+//! is sketched as a `Summarizer` trait but not wired into the default
+//! pipeline yet — first prove Pin + Dedup carries real long tasks.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use forge_llm::{ChatMessage, Role};
+
+/// Stub written into the `content` of older duplicate `tool_result`s. The
+/// LLM sees this and learns "the answer is the next time this same call
+/// appears". Kept short on purpose — every byte here counts against budget.
+pub const DEDUP_STUB: &str = "<compacted: see later identical call>";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionConfig {
+    /// Always retain the first `keep_first` messages. Defaults to 2
+    /// (system prompt + original user task).
+    pub keep_first: usize,
+    /// Always retain the last `keep_last` messages — the agent's recent
+    /// working set.
+    pub keep_last: usize,
+    /// When true, replace older duplicate `tool_result` contents with
+    /// [`DEDUP_STUB`].
+    pub dedup_tool_results: bool,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            keep_first: 2,
+            keep_last: 4,
+            dedup_tool_results: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Compaction {
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    /// Number of `tool_result` messages whose content got stubbed.
+    pub deduped_messages: usize,
+}
+
+impl Compaction {
+    pub fn fired(&self) -> bool {
+        self.deduped_messages > 0 || self.after_tokens < self.before_tokens
+    }
+}
+
+pub struct Compactor {
+    config: CompactionConfig,
+}
+
+impl Compactor {
+    pub fn new(config: CompactionConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn default_pipeline() -> Self {
+        Self::new(CompactionConfig::default())
+    }
+
+    pub fn config(&self) -> &CompactionConfig {
+        &self.config
+    }
+
+    /// Compact `history` in place. Returns metadata describing what changed.
+    pub fn compact(&self, history: &mut [ChatMessage]) -> Compaction {
+        let before_messages = history.len();
+        let before_tokens = estimate_tokens(history);
+
+        let pinned_first = self.config.keep_first.min(history.len());
+        let pinned_last = self
+            .config
+            .keep_last
+            .min(history.len().saturating_sub(pinned_first));
+
+        let deduped = if self.config.dedup_tool_results {
+            dedup_tool_results(history, pinned_first, pinned_last)
+        } else {
+            0
+        };
+
+        Compaction {
+            before_messages,
+            after_messages: history.len(),
+            before_tokens,
+            after_tokens: estimate_tokens(history),
+            deduped_messages: deduped,
+        }
+    }
+}
+
+/// Cheap token estimator: `bytes / 4`. Slightly pessimistic for code and
+/// ASCII; good enough for budget bookkeeping. Replace with a tokenizer-
+/// aware count when prompt_eval_count reconciliation isn't enough.
+pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
+    let mut bytes: usize = 0;
+    for m in history {
+        bytes += m.content.len();
+        if let Some(ref id) = m.tool_call_id {
+            bytes += id.len();
+        }
+        for tc in &m.tool_calls {
+            bytes += tc.name.len() + tc.id.len();
+            bytes += tc.args.to_string().len();
+        }
+    }
+    bytes / 4
+}
+
+/// In-place: replace the `content` of earlier duplicate `tool_result`
+/// messages with [`DEDUP_STUB`]. We never *drop* messages — that creates
+/// an assistant_with_tool_call / tool_result pairing mismatch which most
+/// LLM backends reject. Returns the number of stubbed messages.
+///
+/// **Pin semantics for dedup:** `keep_first` protects the head against
+/// modification (typically system + original user). `keep_last` only
+/// protects structure — *content rewrite* via dedup is still allowed
+/// inside the recent window, because the whole point of dedup is to
+/// shrink an older identical even when its newer twin is also recent.
+fn dedup_tool_results(
+    history: &mut [ChatMessage],
+    pinned_first: usize,
+    _pinned_last: usize,
+) -> usize {
+    // Index every tool_call across the whole conversation, keyed by id.
+    let mut id_meta: HashMap<String, (String, String)> = HashMap::new();
+    for m in history.iter() {
+        for tc in &m.tool_calls {
+            id_meta.insert(tc.id.clone(), (tc.name.clone(), tc.args.to_string()));
+        }
+    }
+
+    let mut last_seen: HashMap<(String, String), usize> = HashMap::new();
+    let mut to_stub: Vec<usize> = Vec::new();
+
+    for (idx, m) in history.iter().enumerate() {
+        if m.role != Role::Tool {
+            continue;
+        }
+        let Some(id) = m.tool_call_id.as_deref() else {
+            continue;
+        };
+        let Some(meta) = id_meta.get(id) else {
+            continue;
+        };
+        if let Some(prev_idx) = last_seen.insert(meta.clone(), idx) {
+            // Earlier identical exists at prev_idx. Stub it unless the
+            // *earlier* one falls inside the keep_first region (which is
+            // sacred — typically just system + original user; tool_results
+            // there are rare but still protected).
+            if prev_idx >= pinned_first {
+                to_stub.push(prev_idx);
+            }
+        }
+    }
+
+    let mut stubbed = 0;
+    for idx in to_stub {
+        if history[idx].content == DEDUP_STUB {
+            continue;
+        }
+        // Only rewrite if the stub is actually smaller — otherwise dedup
+        // would inflate the budget on tiny tool_results.
+        if history[idx].content.len() > DEDUP_STUB.len() {
+            history[idx].content = DEDUP_STUB.to_string();
+            stubbed += 1;
+        }
+    }
+    stubbed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_llm::ToolCall;
+    use serde_json::json;
+
+    fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args,
+        }
+    }
+
+    fn assistant_with_call(id: &str, name: &str, args: serde_json::Value) -> ChatMessage {
+        let mut m = ChatMessage::assistant("");
+        m.tool_calls = vec![tool_call(id, name, args)];
+        m
+    }
+
+    fn tool_result(id: &str, body: &str) -> ChatMessage {
+        ChatMessage::tool(id, body)
+    }
+
+    fn long_history() -> Vec<ChatMessage> {
+        // system + user, then 3 fs.read pairs with same args, then 1 last turn.
+        let mut h = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("do the thing"),
+        ];
+        let args = json!({"path": "src/lib.rs"});
+        // assistant -> tool, three times for the same args
+        h.push(assistant_with_call("c1", "fs.read", args.clone()));
+        h.push(tool_result(
+            "c1",
+            "first read result: 1000 lines of source code go here",
+        ));
+        h.push(assistant_with_call("c2", "fs.read", args.clone()));
+        h.push(tool_result(
+            "c2",
+            "second read result: same 1000 lines of source code",
+        ));
+        h.push(assistant_with_call("c3", "fs.read", args));
+        h.push(tool_result(
+            "c3",
+            "third read result: same as the first two",
+        ));
+        h.push(ChatMessage::assistant("ok done"));
+        h
+    }
+
+    #[test]
+    fn dedup_stubs_earlier_duplicate_tool_results() {
+        let mut h = long_history();
+        let comp = Compactor::default_pipeline();
+        let r = comp.compact(&mut h);
+        // 3 reads, 2 earlier ones should be stubbed.
+        assert_eq!(r.deduped_messages, 2);
+        // Confirm the LAST result still has its original content.
+        let last_tool_result = h
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .expect("at least one tool message");
+        assert!(last_tool_result.content.contains("third read"));
+        // Confirm an earlier one got stubbed.
+        let stubbed_count = h.iter().filter(|m| m.content == DEDUP_STUB).count();
+        assert_eq!(stubbed_count, 2);
+    }
+
+    #[test]
+    fn distinct_args_are_never_deduped() {
+        let mut h = vec![
+            ChatMessage::system(""),
+            ChatMessage::user(""),
+            assistant_with_call("a", "fs.read", json!({"path": "src/lib.rs"})),
+            tool_result("a", "first"),
+            assistant_with_call("b", "fs.read", json!({"path": "src/main.rs"})),
+            tool_result("b", "second"),
+        ];
+        let comp = Compactor::default_pipeline();
+        let r = comp.compact(&mut h);
+        assert_eq!(r.deduped_messages, 0);
+    }
+
+    #[test]
+    fn pinned_first_region_is_protected() {
+        // 3 reads in a row; keep_first = 4 includes the first read pair,
+        // so it should be protected.
+        let mut h = vec![
+            ChatMessage::system(""),
+            ChatMessage::user(""),
+            assistant_with_call("a", "fs.read", json!({"path": "x"})),
+            tool_result("a", "first result, longer than the stub on purpose"),
+            assistant_with_call("b", "fs.read", json!({"path": "x"})),
+            tool_result("b", "second result, also longer than the stub here"),
+            assistant_with_call("c", "fs.read", json!({"path": "x"})),
+            tool_result("c", "third result, latest version"),
+        ];
+        let cfg = CompactionConfig {
+            keep_first: 4, // pins through "first" tool_result
+            keep_last: 0,
+            dedup_tool_results: true,
+        };
+        let comp = Compactor::new(cfg);
+        comp.compact(&mut h);
+        // "first" should still be intact; "second" should be stubbed.
+        assert!(h[3].content.starts_with("first"));
+        assert_eq!(h[5].content, DEDUP_STUB);
+    }
+
+    #[test]
+    fn keep_last_preserves_structure_but_dedup_collapses_older_duplicates() {
+        // keep_last protects MESSAGES (no drops, no rewrite of role/structure)
+        // but dedup is allowed to rewrite the CONTENT of older identicals so
+        // we actually save tokens on long repetitive runs.
+        let mut h = vec![
+            ChatMessage::system(""),
+            ChatMessage::user(""),
+            assistant_with_call("a", "fs.read", json!({"path": "x"})),
+            tool_result("a", "first read result, longer than the stub"),
+            assistant_with_call("b", "fs.read", json!({"path": "x"})),
+            tool_result("b", "second read result, longer than the stub"),
+            assistant_with_call("c", "fs.read", json!({"path": "x"})),
+            tool_result("c", "third read result, the latest one we keep"),
+        ];
+        let cfg = CompactionConfig {
+            keep_first: 0,
+            keep_last: 4,
+            dedup_tool_results: true,
+        };
+        let comp = Compactor::new(cfg);
+        let r = comp.compact(&mut h);
+        // Most recent identical is intact.
+        assert_eq!(h[7].content, "third read result, the latest one we keep");
+        // Older identicals are stubbed (even though one sits inside keep_last).
+        assert_eq!(h[3].content, DEDUP_STUB);
+        assert_eq!(h[5].content, DEDUP_STUB);
+        assert_eq!(r.deduped_messages, 2);
+        // Structure preserved: same number of messages, tool_calls intact.
+        assert_eq!(h.len(), 8);
+        assert_eq!(h[2].tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn estimate_tokens_is_bytes_over_four() {
+        let h = vec![
+            ChatMessage::system("12345678"), // 8 bytes
+            ChatMessage::user("abcdabcd"),   // 8 bytes
+        ];
+        // bytes=16 → 4 tokens
+        assert_eq!(estimate_tokens(&h), 4);
+    }
+
+    #[test]
+    fn compaction_records_token_drop() {
+        let mut h = long_history();
+        let comp = Compactor::default_pipeline();
+        let r = comp.compact(&mut h);
+        assert!(r.fired());
+        assert!(
+            r.after_tokens < r.before_tokens,
+            "after_tokens ({}) should be < before_tokens ({})",
+            r.after_tokens,
+            r.before_tokens
+        );
+    }
+
+    #[test]
+    fn dedup_off_means_no_changes() {
+        let mut h = long_history();
+        let cfg = CompactionConfig {
+            keep_first: 2,
+            keep_last: 4,
+            dedup_tool_results: false,
+        };
+        let comp = Compactor::new(cfg);
+        let r = comp.compact(&mut h);
+        assert_eq!(r.deduped_messages, 0);
+        assert_eq!(r.before_tokens, r.after_tokens);
+    }
+}
