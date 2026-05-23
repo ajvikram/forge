@@ -18,6 +18,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 async-stream = { workspace = true }
 bytes = { workspace = true }
+blake3 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

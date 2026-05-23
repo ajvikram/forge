@@ -361,6 +361,11 @@ async fn run_inner(
         renderer.on_assistant_complete();
         total_tokens = total_tokens.saturating_add(iter_tokens_prompt + iter_tokens_completion);
 
+        // Tool-call format shim: some models (notably Qwen2.5-Coder) emit
+        // tool calls as inline JSON in content instead of Ollama's native
+        // tool_calls field. Recover the call so the agent makes progress.
+        let (content, tool_calls) = forge_llm::extract_inline_tool_calls(content, tool_calls);
+
         transcript.log(&TranscriptEvent::LlmResponse {
             iter: iterations,
             content: content.clone(),

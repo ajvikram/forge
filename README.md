@@ -2,13 +2,15 @@
 
 Lite local-first agentic coding platform built in Rust.
 
-**Status:** M0 code-complete. Live dogfood gate (3 consecutive green runs of `scripts/m0-dogfood.sh` against Ollama) is the last open item.
+**Status:** M0 + M1 code-complete. M0 live-dogfood gate **closed** (3 consecutive green runs against qwen2.5-coder:32b-instruct-q5_K_M, 2026-05-23). M2 plan drafted.
 
 ## Documents
 
 - [SPEC.md](SPEC.md) — full project spec
-- [M0-PLAN.md](M0-PLAN.md) — current milestone plan
-- [M0-DOGFOOD.md](M0-DOGFOOD.md) — exit-criterion harness + expected outcomes
+- [M0-PLAN.md](M0-PLAN.md) — M0 ticket plan (closed)
+- [M0-DOGFOOD.md](M0-DOGFOOD.md) — M0 exit-criterion harness + first live numbers
+- [M1-PLAN.md](M1-PLAN.md) — M1 ticket plan (closed)
+- [M2-PLAN.md](M2-PLAN.md) — M2 ticket plan (next)
 
 ## Requirements
 

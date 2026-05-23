@@ -2,10 +2,12 @@
 
 pub mod mock;
 mod ollama;
+pub mod shim;
 mod types;
 
 pub use mock::ScriptedClient;
 pub use ollama::OllamaClient;
+pub use shim::extract_inline_tool_calls;
 pub use types::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, LlmError, Role, ToolCall, ToolSchema, Usage,
 };

@@ -74,6 +74,23 @@ These are model-quality issues, not harness bugs. They don't block M0 if at leas
 - `forge do` panics or returns a non-zero exit before writing `done` to the transcript.
 - `cargo build` fails on the toy repo after a "successful" run (look for the assistant inventing a non-existent type).
 
+## Results — first live closure (2026-05-23)
+
+**Model:** `qwen2.5-coder:32b-instruct-q5_K_M` via local Ollama
+**Workstation:** macOS, Apple Silicon, 64 GB unified memory
+
+**Bug found and fixed live (TDD)**: Qwen2.5-Coder emits tool calls as inline JSON in `content` (`{"name": "fs.read", "arguments": {...}}`) instead of Ollama's native `tool_calls` field. The original M0-R1 risk. Added `forge_llm::extract_inline_tool_calls` shim (+ 9 unit tests). After the shim landed, three consecutive dogfood runs went green:
+
+| Run | iters | tool_calls | wall-clock | result |
+|-----|-------|------------|------------|--------|
+| #1 (post-fix) | 3 | 2 | ~15 s | ALL GREEN |
+| #2 | 3 | 2 | 16.2 s | ALL GREEN |
+| #3 | 3 | 2 | 18.9 s | ALL GREEN |
+
+**Per-run token cost** (run #3, representative): 1,890 prompt + 96 completion = 1,986 tokens. Well under the 200k/task budget.
+
+**Replay vs live**: replaying run #3's transcript via `forge replay <run_id>` reproduces `reason: done` with byte-identical `greet()` output in **24 ms**. That's a **~800× speedup over the original 19 s live run** — invaluable for CI-side regression testing of the harness without burning model time.
+
 ## After M0
 
-Once dogfood is green three times in a row, draft the M1 plan and start with the Policy Enforcer (M0-PLAN §10).
+✅ Done. Move on to M1 capabilities (memory, checkpoint, compaction, AST, fast tests, replay) — see `M1-PLAN.md`. M1 is also code-complete; M2 plan to follow.

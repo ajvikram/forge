@@ -422,6 +422,7 @@ version = "0.0.1"
 dependencies = [
  "async-stream",
  "async-trait",
+ "blake3",
  "bytes",
  "forge-types",
  "futures",
