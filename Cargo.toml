@@ -13,10 +13,15 @@ members = [
 exclude = ["examples/toy-repo"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.80"
+description = "Forge — local-first agentic coding harness"
+homepage = "https://github.com/ajvikram/forge"
+repository = "https://github.com/ajvikram/forge"
+keywords = ["agent", "llm", "ollama", "coding", "harness"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 forge-types = { path = "crates/forge-types" }

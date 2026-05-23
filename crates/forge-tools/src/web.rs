@@ -221,6 +221,176 @@ impl Tool for WebSearch {
     }
 }
 
+// ---------- web.fetch ----------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FetchArgs {
+    /// URL to GET. Must be http(s).
+    url: String,
+    /// Cap on returned body bytes (default 65536, max 1048576).
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    /// If true, strip HTML tags + whitespace down to plain text.
+    /// Default true — the agent rarely wants the raw markup.
+    #[serde(default = "default_as_text")]
+    as_text: bool,
+}
+
+fn default_as_text() -> bool {
+    true
+}
+
+/// Plug-in HTTP fetcher trait so tests can stub the network without
+/// reaching the wire. Production uses [`ReqwestFetcher`].
+#[async_trait]
+pub trait Fetcher: Send + Sync {
+    async fn get(&self, url: &str) -> Result<FetchOutcome, ToolError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchOutcome {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+pub struct ReqwestFetcher {
+    client: reqwest::Client,
+}
+
+impl Default for ReqwestFetcher {
+    fn default() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("forge-agent/0.1.0 (+local; respect robots)")
+                .build()
+                .expect("reqwest builder"),
+        }
+    }
+}
+
+#[async_trait]
+impl Fetcher for ReqwestFetcher {
+    async fn get(&self, url: &str) -> Result<FetchOutcome, ToolError> {
+        // Cheap prefix check — reqwest itself rejects malformed URLs.
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ToolError::InvalidArgs {
+                tool: "web.fetch".into(),
+                detail: format!("only http(s) URLs are allowed; got '{url}'"),
+            });
+        }
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ToolError::Other(format!("fetch failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| ToolError::Other(format!("read body: {e}")))?
+            .to_vec();
+        Ok(FetchOutcome {
+            status,
+            content_type,
+            body,
+        })
+    }
+}
+
+pub struct WebFetch {
+    fetcher: std::sync::Arc<dyn Fetcher>,
+}
+
+impl Default for WebFetch {
+    fn default() -> Self {
+        Self {
+            fetcher: std::sync::Arc::new(ReqwestFetcher::default()),
+        }
+    }
+}
+
+impl WebFetch {
+    pub fn with_fetcher(fetcher: std::sync::Arc<dyn Fetcher>) -> Self {
+        Self { fetcher }
+    }
+}
+
+#[async_trait]
+impl Tool for WebFetch {
+    fn id(&self) -> &str {
+        "web.fetch"
+    }
+    fn description(&self) -> &str {
+        "HTTP GET a URL and return its body (HTML stripped to text by default). \
+         Requires --allow-network. Body is capped to max_bytes."
+    }
+    fn schema(&self) -> Value {
+        schema_for::<FetchArgs>()
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions {
+            network: true,
+            ..Permissions::NONE
+        }
+    }
+
+    async fn invoke(&self, args: Value, _ctx: &Ctx) -> ToolResult {
+        let args: FetchArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+            tool: self.id().to_string(),
+            detail: e.to_string(),
+        })?;
+        let max = args.max_bytes.unwrap_or(64 * 1024).clamp(1, 1024 * 1024);
+        let outcome = self.fetcher.get(&args.url).await?;
+
+        let (body_str, truncated) = if args.as_text && is_html(outcome.content_type.as_deref()) {
+            let text = strip_html(&String::from_utf8_lossy(&outcome.body));
+            truncate_str(&text, max)
+        } else {
+            // Try to render as UTF-8; if not, hex-summarize first N bytes.
+            match std::str::from_utf8(&outcome.body) {
+                Ok(s) => truncate_str(s, max),
+                Err(_) => (
+                    format!("<binary, {} bytes>", outcome.body.len()),
+                    outcome.body.len() > max,
+                ),
+            }
+        };
+
+        Ok(json!({
+            "url": args.url,
+            "status": outcome.status,
+            "content_type": outcome.content_type,
+            "body": body_str,
+            "truncated": truncated,
+        }))
+    }
+}
+
+fn is_html(content_type: Option<&str>) -> bool {
+    content_type
+        .map(|c| c.to_ascii_lowercase().contains("html"))
+        .unwrap_or(false)
+}
+
+fn truncate_str(s: &str, limit: usize) -> (String, bool) {
+    if s.len() <= limit {
+        return (s.to_string(), false);
+    }
+    let mut end = limit;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +447,88 @@ mod tests {
         async fn search(&self, _q: &str, _limit: usize) -> Result<Vec<SearchResult>, ToolError> {
             Ok(self.0.clone())
         }
+    }
+
+    // ---------- web.fetch tests ----------
+
+    struct StubFetcher {
+        status: u16,
+        content_type: Option<String>,
+        body: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl Fetcher for StubFetcher {
+        async fn get(&self, _url: &str) -> Result<FetchOutcome, ToolError> {
+            Ok(FetchOutcome {
+                status: self.status,
+                content_type: self.content_type.clone(),
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    fn ctx() -> Ctx {
+        Ctx::new(std::env::temp_dir())
+    }
+
+    #[tokio::test]
+    async fn web_fetch_returns_body_for_text_response() {
+        let t = WebFetch::with_fetcher(std::sync::Arc::new(StubFetcher {
+            status: 200,
+            content_type: Some("text/plain; charset=utf-8".into()),
+            body: b"hello, world".to_vec(),
+        }));
+        let out = t.invoke(json!({"url": "http://x/"}), &ctx()).await.unwrap();
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["body"], "hello, world");
+        assert_eq!(out["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_strips_html_when_as_text_is_default() {
+        let t = WebFetch::with_fetcher(std::sync::Arc::new(StubFetcher {
+            status: 200,
+            content_type: Some("text/html".into()),
+            body: b"<html><body><h1>Hi</h1><p>There</p></body></html>".to_vec(),
+        }));
+        let out = t.invoke(json!({"url": "http://x/"}), &ctx()).await.unwrap();
+        let body = out["body"].as_str().unwrap();
+        assert!(!body.contains("<"));
+        assert!(body.contains("Hi"));
+        assert!(body.contains("There"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_truncates_oversized_body() {
+        let big = "a".repeat(200_000);
+        let t = WebFetch::with_fetcher(std::sync::Arc::new(StubFetcher {
+            status: 200,
+            content_type: Some("text/plain".into()),
+            body: big.into_bytes(),
+        }));
+        let out = t
+            .invoke(json!({"url": "http://x/", "max_bytes": 1024}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(out["body"].as_str().unwrap().len(), 1024);
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_rejects_non_http_url() {
+        let t = WebFetch::default();
+        let err = t
+            .invoke(json!({"url": "file:///etc/passwd"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_declares_network_permission() {
+        let t = WebFetch::default();
+        assert!(t.permissions().network);
     }
 
     #[tokio::test]

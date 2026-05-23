@@ -26,7 +26,7 @@ use forge_tools::{
     lint::LintRun,
     shell::ShellExec,
     test::TestRun,
-    web::WebSearch,
+    web::{WebFetch, WebSearch},
     DEFAULT_ENABLED_TOOLS, NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS,
 };
 use forge_types::{Config, ConfigOverrides, ModelProfile};
@@ -234,16 +234,18 @@ fn build_router(
     ];
     if allow_network {
         tools.push(("web.search", Arc::new(WebSearch::default())));
+        tools.push(("web.fetch", Arc::new(WebFetch::default())));
     }
     for (id, tool) in tools {
         debug_assert!(
             !is_forbidden_in_m0(id),
             "tried to register forbidden tool: {id}"
         );
-        // web.search only present when allow_network is on; not in the
-        // default catalog. All other tools must be on DEFAULT_ENABLED_TOOLS.
+        // Opt-in network tools (web.*) only get registered when
+        // allow_network is on; not in the default catalog. Everything
+        // else must be on DEFAULT_ENABLED_TOOLS.
         debug_assert!(
-            id == "web.search" || DEFAULT_ENABLED_TOOLS.contains(&id),
+            NETWORK_TOOL_IDS.contains(&id) || DEFAULT_ENABLED_TOOLS.contains(&id),
             "{id} not on DEFAULT_ENABLED_TOOLS"
         );
         let registered: Arc<dyn forge_tools::Tool> = match cache {

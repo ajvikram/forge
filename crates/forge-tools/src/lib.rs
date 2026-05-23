@@ -47,17 +47,13 @@ pub const DEFAULT_ENABLED_TOOLS: &[&str] = &[
 /// Note: `web.search` was on this list through M1; M2 graduates it to an
 /// opt-in tool (still off by default — needs `--allow-network`). The
 /// browser surface stays forbidden until M3.
-pub const M0_FORBIDDEN_TOOLS: &[&str] = &[
-    "web.fetch",
-    "browser.navigate",
-    "browser.click",
-    "browser.screenshot",
-];
+pub const M0_FORBIDDEN_TOOLS: &[&str] =
+    &["browser.navigate", "browser.click", "browser.screenshot"];
 
 /// IDs of tools that touch the network. The CLI consults this list when
 /// building the runtime PolicyEngine (PE4) so a network tool is blocked
 /// unless `--allow-network` is set.
-pub const NETWORK_TOOL_IDS: &[&str] = &["web.search"];
+pub const NETWORK_TOOL_IDS: &[&str] = &["web.search", "web.fetch"];
 
 /// True if `id` is on [`M0_FORBIDDEN_TOOLS`]. Use this as a defensive check
 /// in router-building code paths to make sure no future refactor silently

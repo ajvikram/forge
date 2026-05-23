@@ -367,7 +367,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "forge-ast"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "forge-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "forge-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "forge-llm"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "forge-pe"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "forge-ast",
  "forge-tools",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "forge-store"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "forge-tools"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "forge-types"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

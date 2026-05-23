@@ -118,6 +118,8 @@ impl Tool for TestRun {
             Runner::Nextest | Runner::CargoTest => parse_libtest_summary(&stdout_full),
             Runner::Pytest => parse_pytest_summary(&stdout_full),
             Runner::GoTest => parse_go_test_summary(&stdout_full),
+            Runner::Maven => parse_maven_summary(&stdout_full),
+            Runner::Gradle => parse_gradle_summary(&stdout_full),
         };
         let (stdout, stdout_truncated) = truncate(&stdout_full, OUTPUT_LIMIT_BYTES);
         let (stderr, stderr_truncated) = truncate(&stderr_full, OUTPUT_LIMIT_BYTES);
@@ -162,6 +164,8 @@ enum Runner {
     CargoTest,
     Pytest,
     GoTest,
+    Maven,
+    Gradle,
 }
 
 impl Runner {
@@ -171,6 +175,8 @@ impl Runner {
             Self::CargoTest => "cargo-test",
             Self::Pytest => "pytest",
             Self::GoTest => "go-test",
+            Self::Maven => "maven",
+            Self::Gradle => "gradle",
         }
     }
 }
@@ -191,6 +197,14 @@ fn pick_runner(workspace: &Path) -> Option<Runner> {
     }
     if workspace.join("go.mod").exists() {
         return Some(Runner::GoTest);
+    }
+    // Gradle takes priority over Maven when both are present (a polyglot
+    // project that drives builds with Gradle).
+    if workspace.join("build.gradle").exists() || workspace.join("build.gradle.kts").exists() {
+        return Some(Runner::Gradle);
+    }
+    if workspace.join("pom.xml").exists() {
+        return Some(Runner::Maven);
     }
     None
 }
@@ -240,6 +254,29 @@ fn build_cmd(runner: &Runner, args: &TestArgs, workspace: &Path) -> Command {
             }
             if let Some(f) = &args.filter {
                 cmd.arg("-run").arg(f);
+            }
+            common(cmd, workspace)
+        }
+        Runner::Maven => {
+            let mut cmd = Command::new("mvn");
+            cmd.arg("-B").arg("test");
+            if let Some(f) = &args.filter {
+                cmd.arg(format!("-Dtest={f}"));
+            }
+            common(cmd, workspace)
+        }
+        Runner::Gradle => {
+            // Prefer wrapper if present + executable. Falls back to system gradle.
+            let wrapper = workspace.join("gradlew");
+            let bin = if wrapper.exists() {
+                wrapper.to_string_lossy().into_owned()
+            } else {
+                "gradle".to_string()
+            };
+            let mut cmd = Command::new(bin);
+            cmd.arg("test").arg("--console=plain").arg("--quiet");
+            if let Some(f) = &args.filter {
+                cmd.arg("--tests").arg(f);
             }
             common(cmd, workspace)
         }
@@ -299,7 +336,13 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
         if path.is_dir() {
             collect_rs_files(&path, out)?;
-        } else if name.ends_with(".rs") || name.ends_with(".py") || name.ends_with(".go") {
+        } else if name.ends_with(".rs")
+            || name.ends_with(".py")
+            || name.ends_with(".go")
+            || name.ends_with(".java")
+            || name.ends_with(".kt")
+            || name.ends_with(".kts")
+        {
             out.push(path);
         }
     }
@@ -410,6 +453,90 @@ fn parse_go_test_summary(stdout: &str) -> TestSummary {
         }
     }
     s
+}
+
+/// Parse Maven's SurefirePlugin summary line:
+///   `[INFO] Tests run: 14, Failures: 1, Errors: 0, Skipped: 2`
+/// Maven emits one such line per module; we take the last (final tally).
+fn parse_maven_summary(stdout: &str) -> TestSummary {
+    let mut total = TestSummary {
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        measured: 0,
+    };
+    let mut latest: Option<(u32, u32, u32, u32)> = None;
+    for line in stdout.lines() {
+        let l = line.trim_start_matches("[INFO]").trim();
+        if !l.starts_with("Tests run:") {
+            continue;
+        }
+        let mut tests = 0u32;
+        let mut failures = 0u32;
+        let mut errors = 0u32;
+        let mut skipped = 0u32;
+        for chunk in l.split(',') {
+            let c = chunk.trim();
+            if let Some(v) = c.strip_prefix("Tests run:").map(str::trim) {
+                tests = v.parse().unwrap_or(0);
+            } else if let Some(v) = c.strip_prefix("Failures:").map(str::trim) {
+                failures = v.parse().unwrap_or(0);
+            } else if let Some(v) = c.strip_prefix("Errors:").map(str::trim) {
+                errors = v.parse().unwrap_or(0);
+            } else if let Some(v) = c.strip_prefix("Skipped:").map(str::trim) {
+                skipped = v.parse().unwrap_or(0);
+            }
+        }
+        latest = Some((tests, failures, errors, skipped));
+    }
+    if let Some((tests, failures, errors, skipped)) = latest {
+        total.failed = failures + errors;
+        total.ignored = skipped;
+        total.passed = tests.saturating_sub(failures + errors + skipped);
+    }
+    total
+}
+
+/// Parse Gradle's test-task summary lines like:
+///   `3 tests completed, 1 failed`
+///   `7 tests completed, 1 failed, 2 skipped`
+fn parse_gradle_summary(stdout: &str) -> TestSummary {
+    let mut total = TestSummary {
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        measured: 0,
+    };
+    let mut latest: Option<(u32, u32, u32)> = None;
+    for line in stdout.lines() {
+        let l = line.trim();
+        if !(l.contains("tests completed") || l.contains("test completed")) {
+            continue;
+        }
+        let mut completed = 0u32;
+        let mut failed = 0u32;
+        let mut skipped = 0u32;
+        for chunk in l.split(',') {
+            let c = chunk.trim();
+            if let Some(rest) = c
+                .strip_suffix("tests completed")
+                .or_else(|| c.strip_suffix("test completed"))
+            {
+                completed = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = c.strip_suffix("failed") {
+                failed = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = c.strip_suffix("skipped") {
+                skipped = rest.trim().parse().unwrap_or(0);
+            }
+        }
+        latest = Some((completed, failed, skipped));
+    }
+    if let Some((completed, failed, skipped)) = latest {
+        total.failed = failed;
+        total.ignored = skipped;
+        total.passed = completed.saturating_sub(failed + skipped);
+    }
+    total
 }
 
 fn parse_count_kind(s: &str) -> Option<(u32, &'static str)> {
@@ -565,6 +692,84 @@ FAIL    example.com/pkg     0.005s
     fn pick_runner_none_for_unknown_workspace() {
         let dir = tempfile::tempdir().unwrap();
         assert!(pick_runner(dir.path()).is_none());
+    }
+
+    #[test]
+    fn pick_runner_picks_maven_on_pom_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pom.xml"), b"<project/>").unwrap();
+        assert!(matches!(pick_runner(dir.path()), Some(Runner::Maven)));
+    }
+
+    #[test]
+    fn pick_runner_picks_gradle_over_maven_when_both_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pom.xml"), b"<project/>").unwrap();
+        std::fs::write(dir.path().join("build.gradle"), b"x").unwrap();
+        assert!(matches!(pick_runner(dir.path()), Some(Runner::Gradle)));
+    }
+
+    #[test]
+    fn pick_runner_picks_gradle_on_kts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("build.gradle.kts"), b"x").unwrap();
+        assert!(matches!(pick_runner(dir.path()), Some(Runner::Gradle)));
+    }
+
+    #[test]
+    fn maven_summary_parses_surefire_line() {
+        let stdout = "[INFO] -------\n\
+                      [INFO] T E S T S\n\
+                      [INFO] -------\n\
+                      [INFO] Running com.example.AdderTest\n\
+                      [INFO] Tests run: 5, Failures: 1, Errors: 0, Skipped: 1, Time elapsed: 0.123 s\n";
+        let s = parse_maven_summary(stdout);
+        assert_eq!(s.passed, 3); // 5 - 1 failure - 0 errors - 1 skipped
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ignored, 1);
+    }
+
+    #[test]
+    fn maven_summary_uses_last_line_for_multi_module() {
+        let stdout = "[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0\n\
+                      [INFO] Tests run: 7, Failures: 2, Errors: 1, Skipped: 0\n";
+        let s = parse_maven_summary(stdout);
+        // Last line wins.
+        assert_eq!(s.failed, 3);
+        assert_eq!(s.passed, 4);
+    }
+
+    #[test]
+    fn gradle_summary_parses_completed_failed() {
+        let stdout = "> Task :test\n\
+                      3 tests completed, 1 failed\n\
+                      BUILD FAILED\n";
+        let s = parse_gradle_summary(stdout);
+        assert_eq!(s.passed, 2);
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ignored, 0);
+    }
+
+    #[test]
+    fn gradle_summary_parses_with_skipped() {
+        let stdout = "7 tests completed, 1 failed, 2 skipped\n";
+        let s = parse_gradle_summary(stdout);
+        assert_eq!(s.passed, 4);
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ignored, 2);
+    }
+
+    #[test]
+    fn workspace_fingerprint_includes_java_and_kotlin() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pom.xml"), b"x").unwrap();
+        std::fs::write(dir.path().join("A.java"), b"class A {}").unwrap();
+        std::fs::write(dir.path().join("B.kt"), b"class B").unwrap();
+        let f1 = workspace_fingerprint(dir.path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(dir.path().join("A.java"), b"class A2 {}").unwrap();
+        let f2 = workspace_fingerprint(dir.path()).unwrap();
+        assert_ne!(f1, f2);
     }
 
     #[test]
