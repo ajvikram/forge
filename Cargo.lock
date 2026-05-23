@@ -384,6 +384,7 @@ dependencies = [
  "clap",
  "forge-core",
  "forge-llm",
+ "forge-pe",
  "forge-store",
  "forge-tools",
  "forge-types",
@@ -402,6 +403,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "forge-llm",
+ "forge-pe",
  "forge-tools",
  "forge-types",
  "futures",
@@ -436,6 +438,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-pe"
+version = "0.0.1"
+dependencies = [
+ "forge-ast",
+ "forge-tools",
+ "forge-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "forge-store"
 version = "0.0.1"
 dependencies = [
@@ -460,6 +477,7 @@ dependencies = [
  "blake3",
  "forge-ast",
  "forge-types",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",

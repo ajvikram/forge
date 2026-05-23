@@ -81,18 +81,15 @@ impl Tool for TestRun {
             Some(rel) => resolve_path(&ctx.repo_root, rel)?,
             None => ctx.repo_root.clone(),
         };
-        if !workspace.join("Cargo.toml").exists() {
-            return Err(ToolError::InvalidArgs {
-                tool: self.id().to_string(),
-                detail: format!(
-                    "no Cargo.toml in {} — only Rust projects supported in M1",
-                    workspace.display()
-                ),
-            });
-        }
+        let runner = pick_runner(&workspace).ok_or_else(|| ToolError::InvalidArgs {
+            tool: self.id().to_string(),
+            detail: format!(
+                "no Cargo.toml, pyproject.toml, setup.py, or go.mod in {} — test.run needs a recognized project",
+                workspace.display()
+            ),
+        })?;
 
         let limit = args.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S).clamp(5, 1800);
-        let runner = pick_runner();
         let mut cmd = build_cmd(&runner, &args, &workspace);
 
         let t0 = Instant::now();
@@ -117,7 +114,11 @@ impl Tool for TestRun {
 
         let stdout_full = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr_full = String::from_utf8_lossy(&output.stderr).into_owned();
-        let summary = parse_libtest_summary(&stdout_full);
+        let summary = match runner {
+            Runner::Nextest | Runner::CargoTest => parse_libtest_summary(&stdout_full),
+            Runner::Pytest => parse_pytest_summary(&stdout_full),
+            Runner::GoTest => parse_go_test_summary(&stdout_full),
+        };
         let (stdout, stdout_truncated) = truncate(&stdout_full, OUTPUT_LIMIT_BYTES);
         let (stderr, stderr_truncated) = truncate(&stderr_full, OUTPUT_LIMIT_BYTES);
 
@@ -141,8 +142,8 @@ impl Tool for TestRun {
             Some(rel) => resolve_path(&ctx.repo_root, rel).ok()?,
             None => ctx.repo_root.clone(),
         };
+        let runner = pick_runner(&workspace)?;
         let fingerprint = workspace_fingerprint(&workspace).ok()?;
-        let runner = pick_runner();
         let mut h = blake3::Hasher::new();
         h.update(self.id().as_bytes());
         h.update(b"|");
@@ -159,6 +160,8 @@ impl Tool for TestRun {
 enum Runner {
     Nextest,
     CargoTest,
+    Pytest,
+    GoTest,
 }
 
 impl Runner {
@@ -166,22 +169,37 @@ impl Runner {
         match self {
             Self::Nextest => "cargo-nextest",
             Self::CargoTest => "cargo-test",
+            Self::Pytest => "pytest",
+            Self::GoTest => "go-test",
         }
     }
 }
 
-fn pick_runner() -> Runner {
-    if which::which("cargo-nextest").is_ok() {
-        Runner::Nextest
-    } else {
-        Runner::CargoTest
+/// Pick a runner by sniffing the workspace. Rust takes priority because
+/// most Forge projects so far are Rust — change if M3+ adds polyglot
+/// support. Returns `None` if no recognized project marker is found.
+fn pick_runner(workspace: &Path) -> Option<Runner> {
+    if workspace.join("Cargo.toml").exists() {
+        return Some(if which::which("cargo-nextest").is_ok() {
+            Runner::Nextest
+        } else {
+            Runner::CargoTest
+        });
     }
+    if workspace.join("pyproject.toml").exists() || workspace.join("setup.py").exists() {
+        return Some(Runner::Pytest);
+    }
+    if workspace.join("go.mod").exists() {
+        return Some(Runner::GoTest);
+    }
+    None
 }
 
 fn build_cmd(runner: &Runner, args: &TestArgs, workspace: &Path) -> Command {
-    let mut cmd = Command::new("cargo");
     match runner {
         Runner::Nextest => {
+            let mut cmd = Command::new("cargo");
+            cmd.env("CARGO_INCREMENTAL", "1");
             cmd.arg("nextest").arg("run");
             if !args.fail_fast {
                 cmd.arg("--no-fail-fast");
@@ -189,8 +207,11 @@ fn build_cmd(runner: &Runner, args: &TestArgs, workspace: &Path) -> Command {
             if let Some(f) = &args.filter {
                 cmd.arg("-E").arg(format!("test({})", f));
             }
+            common(cmd, workspace)
         }
         Runner::CargoTest => {
+            let mut cmd = Command::new("cargo");
+            cmd.env("CARGO_INCREMENTAL", "1");
             cmd.arg("test");
             if !args.fail_fast {
                 cmd.arg("--no-fail-fast");
@@ -198,10 +219,35 @@ fn build_cmd(runner: &Runner, args: &TestArgs, workspace: &Path) -> Command {
             if let Some(f) = &args.filter {
                 cmd.arg("--").arg(f);
             }
+            common(cmd, workspace)
+        }
+        Runner::Pytest => {
+            let mut cmd = Command::new("pytest");
+            cmd.arg("-q");
+            if args.fail_fast {
+                cmd.arg("-x");
+            }
+            if let Some(f) = &args.filter {
+                cmd.arg("-k").arg(f);
+            }
+            common(cmd, workspace)
+        }
+        Runner::GoTest => {
+            let mut cmd = Command::new("go");
+            cmd.arg("test").arg("./...");
+            if args.fail_fast {
+                cmd.arg("-failfast");
+            }
+            if let Some(f) = &args.filter {
+                cmd.arg("-run").arg(f);
+            }
+            common(cmd, workspace)
         }
     }
+}
+
+fn common(mut cmd: Command, workspace: &Path) -> Command {
     cmd.current_dir(workspace)
-        .env("CARGO_INCREMENTAL", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -211,6 +257,12 @@ fn build_cmd(runner: &Runner, args: &TestArgs, workspace: &Path) -> Command {
 /// Walk `root` looking for `*.rs` source files, hashing each one's path +
 /// mtime + size. Skips `target/`, `.forge/`, and dotdirs. Good-enough proxy
 /// for "did the testable surface area change?".
+/// Public re-export of the workspace fingerprint so `lint.run` can share
+/// the same cache key shape as `test.run`.
+pub fn workspace_fingerprint_pub(root: &Path) -> std::io::Result<Vec<u8>> {
+    workspace_fingerprint(root)
+}
+
 fn workspace_fingerprint(root: &Path) -> std::io::Result<Vec<u8>> {
     let mut h = blake3::Hasher::new();
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -241,12 +293,13 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let entry = entry?;
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with('.') || name == "target" {
+        // Skip dotdirs, build outputs, and language-specific cache dirs.
+        if name.starts_with('.') || matches!(name, "target" | "__pycache__" | "node_modules") {
             continue;
         }
         if path.is_dir() {
             collect_rs_files(&path, out)?;
-        } else if name.ends_with(".rs") {
+        } else if name.ends_with(".rs") || name.ends_with(".py") || name.ends_with(".go") {
             out.push(path);
         }
     }
@@ -304,6 +357,61 @@ fn parse_libtest_summary(stdout: &str) -> TestSummary {
 /// Slide a 2-wide window across the whitespace tokens, looking for the
 /// first `(number, kind_keyword)` pair. Tolerates leading "ok." prefix and
 /// nextest's `Summary [   0.123s] 14 tests run:` boilerplate.
+/// Parse pytest's terminal summary. The relevant line looks like:
+///   `=== 3 passed, 1 failed, 2 skipped in 0.15s ===`
+/// or `=== 5 passed in 0.04s ===` for clean runs.
+fn parse_pytest_summary(stdout: &str) -> TestSummary {
+    let mut total = TestSummary {
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        measured: 0,
+    };
+    for line in stdout.lines() {
+        let l = line.trim();
+        if !(l.starts_with("===") && l.contains("in") && l.ends_with("===")) {
+            continue;
+        }
+        for piece in l.trim_matches('=').split(',') {
+            let p = piece.trim();
+            if let Some((count, kind)) = parse_count_kind(p) {
+                match kind {
+                    "passed" => total.passed += count,
+                    "failed" => total.failed += count,
+                    "error" | "errored" => total.failed += count,
+                    "skipped" | "ignored" => total.ignored += count,
+                    "xfailed" | "xpassed" => total.passed += count,
+                    _ => {}
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Parse `go test ./...` output. Counts `--- PASS:` / `--- FAIL:` lines.
+/// Per-package PASS/ok and FAIL summary lines aren't useful since they
+/// don't carry counts.
+fn parse_go_test_summary(stdout: &str) -> TestSummary {
+    let mut s = TestSummary {
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        measured: 0,
+    };
+    for line in stdout.lines() {
+        let l = line.trim_start();
+        if l.starts_with("--- PASS:") {
+            s.passed += 1;
+        } else if l.starts_with("--- FAIL:") {
+            s.failed += 1;
+        } else if l.starts_with("--- SKIP:") {
+            s.ignored += 1;
+        }
+    }
+    s
+}
+
 fn parse_count_kind(s: &str) -> Option<(u32, &'static str)> {
     let tokens: Vec<&str> = s.split_whitespace().collect();
     for w in tokens.windows(2) {
@@ -315,6 +423,9 @@ fn parse_count_kind(s: &str) -> Option<(u32, &'static str)> {
         let kind = match kind_str {
             "passed" => "passed",
             "failed" => "failed",
+            "error" | "errors" => "error",
+            "xfailed" => "xfailed",
+            "xpassed" => "xpassed",
             "ignored" => "ignored",
             "skipped" => "skipped",
             "measured" => "measured",
@@ -392,6 +503,80 @@ mod tests {
         let s = parse_libtest_summary(stdout);
         assert_eq!(s.passed, 14);
         assert_eq!(s.failed, 0);
+    }
+
+    #[test]
+    fn pytest_summary_parses_mixed() {
+        let stdout = "\
+collected 6 items
+
+test_x.py ..F..s
+
+============ 4 passed, 1 failed, 1 skipped in 0.05s ============
+";
+        let s = parse_pytest_summary(stdout);
+        assert_eq!(s.passed, 4);
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ignored, 1);
+    }
+
+    #[test]
+    fn pytest_summary_parses_clean_run() {
+        let stdout = "================== 5 passed in 0.04s ==================";
+        let s = parse_pytest_summary(stdout);
+        assert_eq!(s.passed, 5);
+        assert_eq!(s.failed, 0);
+    }
+
+    #[test]
+    fn go_test_summary_counts_per_test_lines() {
+        let stdout = "\
+=== RUN   TestAdd
+--- PASS: TestAdd (0.00s)
+=== RUN   TestSub
+--- FAIL: TestSub (0.00s)
+=== RUN   TestSkip
+--- SKIP: TestSkip (0.00s)
+FAIL
+exit status 1
+FAIL    example.com/pkg     0.005s
+";
+        let s = parse_go_test_summary(stdout);
+        assert_eq!(s.passed, 1);
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ignored, 1);
+    }
+
+    #[test]
+    fn pick_runner_picks_pytest_on_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), b"[tool.pytest]\n").unwrap();
+        assert!(matches!(pick_runner(dir.path()), Some(Runner::Pytest)));
+    }
+
+    #[test]
+    fn pick_runner_picks_go_on_go_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), b"module example.com/x\n").unwrap();
+        assert!(matches!(pick_runner(dir.path()), Some(Runner::GoTest)));
+    }
+
+    #[test]
+    fn pick_runner_none_for_unknown_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pick_runner(dir.path()).is_none());
+    }
+
+    #[test]
+    fn workspace_fingerprint_changes_when_python_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), b"x").unwrap();
+        std::fs::write(dir.path().join("app.py"), b"x = 1\n").unwrap();
+        let f1 = workspace_fingerprint(dir.path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(dir.path().join("app.py"), b"x = 2\n").unwrap();
+        let f2 = workspace_fingerprint(dir.path()).unwrap();
+        assert_ne!(f1, f2);
     }
 
     #[test]

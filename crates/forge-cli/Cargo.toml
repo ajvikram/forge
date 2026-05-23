@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 forge-core = { workspace = true }
 forge-llm = { workspace = true }
+forge-pe = { workspace = true }
 forge-store = { workspace = true }
 forge-tools = { workspace = true }
 forge-types = { workspace = true }

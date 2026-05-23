@@ -14,14 +14,20 @@ use forge_core::{
     run_task, Compactor, QuietRenderer, Renderer, StdoutRenderer, ToolRouter,
 };
 use forge_llm::{ChatResponse, Client, OllamaClient, ScriptedClient, ToolCall, Usage};
+use forge_pe::{
+    policies::{NetworkBoundaryPolicy, ShellAllowlistPolicy, SyntaxOnDiskPolicy, TestFirstPolicy},
+    PolicyEngine,
+};
 use forge_store::{MemoTool, SqliteCache, SqliteStore, ToolCache};
 use forge_tools::{
     code::CodeOutline,
     fs::{FsGrep, FsList, FsRead, FsWrite},
     is_forbidden_in_m0,
+    lint::LintRun,
     shell::ShellExec,
     test::TestRun,
-    DEFAULT_ENABLED_TOOLS,
+    web::WebSearch,
+    DEFAULT_ENABLED_TOOLS, NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS,
 };
 use forge_types::{Config, ConfigOverrides, ModelProfile};
 
@@ -69,6 +75,9 @@ enum Command {
         /// Allow arbitrary shell commands (default: M0 allowlist only).
         #[arg(long)]
         allow_shell: bool,
+        /// Allow tools that touch the network (web.search etc.).
+        #[arg(long)]
+        allow_network: bool,
         /// Suppress progress output; print only the run directory on exit.
         #[arg(long)]
         quiet: bool,
@@ -200,15 +209,20 @@ fn resolve_model(cfg: &Config) -> String {
 /// override `Tool::cache_key` to return `Some` use the cache; others
 /// (`fs.write`, `shell.exec`, `fs.grep`) short-circuit through to the
 /// underlying tool with no overhead.
-fn build_router(allow_shell: bool, cache: Option<Arc<dyn ToolCache>>) -> ToolRouter {
+fn build_router(
+    allow_shell: bool,
+    allow_network: bool,
+    cache: Option<Arc<dyn ToolCache>>,
+) -> ToolRouter {
     let mut r = ToolRouter::new();
-    let tools: Vec<(&str, Arc<dyn forge_tools::Tool>)> = vec![
+    let mut tools: Vec<(&str, Arc<dyn forge_tools::Tool>)> = vec![
         ("fs.read", Arc::new(FsRead)),
         ("fs.write", Arc::new(FsWrite)),
         ("fs.list", Arc::new(FsList)),
         ("fs.grep", Arc::new(FsGrep)),
         ("code.outline", Arc::new(CodeOutline)),
         ("test.run", Arc::new(TestRun)),
+        ("lint.run", Arc::new(LintRun)),
         (
             "shell.exec",
             Arc::new(if allow_shell {
@@ -218,13 +232,18 @@ fn build_router(allow_shell: bool, cache: Option<Arc<dyn ToolCache>>) -> ToolRou
             }),
         ),
     ];
+    if allow_network {
+        tools.push(("web.search", Arc::new(WebSearch::default())));
+    }
     for (id, tool) in tools {
         debug_assert!(
             !is_forbidden_in_m0(id),
             "tried to register forbidden tool: {id}"
         );
+        // web.search only present when allow_network is on; not in the
+        // default catalog. All other tools must be on DEFAULT_ENABLED_TOOLS.
         debug_assert!(
-            DEFAULT_ENABLED_TOOLS.contains(&id),
+            id == "web.search" || DEFAULT_ENABLED_TOOLS.contains(&id),
             "{id} not on DEFAULT_ENABLED_TOOLS"
         );
         let registered: Arc<dyn forge_tools::Tool> = match cache {
@@ -235,6 +254,24 @@ fn build_router(allow_shell: bool, cache: Option<Arc<dyn ToolCache>>) -> ToolRou
     }
     r
 }
+
+/// Build the default M2 policy engine: PE1 (syntax on disk) + PE2 (test-
+/// first, window=3) + PE3 (shell allowlist) + PE4 (network boundary).
+/// `network_tool_ids` is the list of tools currently registered that
+/// require network — keep it in sync with `build_router` when network
+/// tools land.
+fn default_policy_engine(network_tool_ids: &'static [&'static str]) -> Arc<PolicyEngine> {
+    let mut pe = PolicyEngine::new();
+    pe.register(Arc::new(SyntaxOnDiskPolicy));
+    pe.register(Arc::new(TestFirstPolicy::new(3)));
+    pe.register(Arc::new(ShellAllowlistPolicy::default_m0()));
+    pe.register(Arc::new(NetworkBoundaryPolicy::new(network_tool_ids)));
+    Arc::new(pe)
+}
+
+/// Tools registered through `build_router` that require network. Shared
+/// with PE4 so the runtime gate and the registration list can't drift.
+const NETWORK_TOOL_IDS: &[&str] = TOOLS_NETWORK_IDS;
 
 /// Open (or create) `<repo>/.forge/memory.db` and return a `ToolCache` over
 /// it. Failures bubble up — the agent will only run when its memory layer
@@ -250,6 +287,7 @@ async fn cmd_do(
     cli: &Cli,
     task: &str,
     allow_shell: bool,
+    allow_network: bool,
     quiet: bool,
     repo: Option<PathBuf>,
 ) -> Result<()> {
@@ -264,7 +302,7 @@ async fn cmd_do(
         OllamaClient::new(cfg.model.backend_url.clone()).context("building Ollama client")?,
     );
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(allow_shell, Some(cache)));
+    let router = Arc::new(build_router(allow_shell, allow_network, Some(cache)));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -283,6 +321,9 @@ async fn cmd_do(
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        allow_shell,
+        allow_network,
     })
     .await
     .context("agent run")?;
@@ -346,7 +387,9 @@ async fn cmd_resume_or_fork(
         OllamaClient::new(cfg.model.backend_url.clone()).context("building Ollama client")?,
     );
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(allow_shell, Some(cache)));
+    // Resume/Fork don't expose --allow-network yet; hardcode off until
+    // we have a use case for resuming with new privileges.
+    let router = Arc::new(build_router(allow_shell, false, Some(cache)));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -365,6 +408,9 @@ async fn cmd_resume_or_fork(
         cancel_signal: None,
         resume_from: Some(ck),
         compactor: Some(Compactor::default_pipeline()),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        allow_shell,
+        allow_network: false,
     })
     .await
     .context("agent run (continuation)")?;
@@ -420,7 +466,7 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
     );
 
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(false, Some(cache)));
+    let router = Arc::new(build_router(false, false, Some(cache)));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -439,6 +485,9 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        allow_shell: false,
+        allow_network: false,
     })
     .await
     .context("replay run")?;
@@ -532,7 +581,7 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     // In-memory store + cache so we can inspect hit/miss stats locally.
     let store = Arc::new(SqliteStore::in_memory().context("opening in-memory store")?);
     let cache: Arc<dyn ToolCache> = Arc::new(SqliteCache::new(store));
-    let router = Arc::new(build_router(false, Some(cache.clone())));
+    let router = Arc::new(build_router(false, false, Some(cache.clone())));
 
     let outcome = run_task(RunInputs {
         task: "add greet that returns hello, world to src/lib.rs".into(),
@@ -546,6 +595,9 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        allow_shell: false,
+        allow_network: false,
     })
     .await
     .context("agent run")?;
@@ -656,10 +708,19 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Do {
             task,
             allow_shell,
+            allow_network,
             quiet,
             repo,
         } => {
-            cmd_do(&cli, task, *allow_shell, *quiet, repo.clone()).await?;
+            cmd_do(
+                &cli,
+                task,
+                *allow_shell,
+                *allow_network,
+                *quiet,
+                repo.clone(),
+            )
+            .await?;
         }
         Command::Selftest { keep } => {
             cmd_selftest(*keep).await?;

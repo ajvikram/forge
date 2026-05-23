@@ -6,6 +6,7 @@ members = [
     "crates/forge-tools",
     "crates/forge-store",
     "crates/forge-ast",
+    "crates/forge-pe",
     "crates/forge-core",
     "crates/forge-cli",
 ]
@@ -23,6 +24,7 @@ forge-llm = { path = "crates/forge-llm" }
 forge-tools = { path = "crates/forge-tools" }
 forge-store = { path = "crates/forge-store" }
 forge-ast = { path = "crates/forge-ast" }
+forge-pe = { path = "crates/forge-pe" }
 forge-core = { path = "crates/forge-core" }
 
 anyhow = "1"

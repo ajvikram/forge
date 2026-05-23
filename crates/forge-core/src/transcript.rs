@@ -74,6 +74,18 @@ pub enum TranscriptEvent {
         after_tokens: usize,
         deduped_messages: usize,
     },
+    /// A Policy returned a non-Allow verdict. `phase` ∈ {"pre","post","final"};
+    /// `severity` ∈ {"warn","block"}; `policy` is the policy's name. When
+    /// severity is "block" at phase "final", the run exits with
+    /// `ExitReason::PolicyViolation` carrying this reason.
+    PolicyViolation {
+        iter: u32,
+        phase: String,
+        policy: String,
+        severity: String,
+        tool_id: String,
+        reason: String,
+    },
     Error {
         message: String,
     },

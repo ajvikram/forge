@@ -26,3 +26,5 @@ jobs:
         run: cargo test --workspace
       - name: forge selftest (offline agent-loop smoke)
         run: cargo run -p forge-cli --quiet -- selftest
+      - name: replay corpus
+        run: scripts/replay-corpus.sh

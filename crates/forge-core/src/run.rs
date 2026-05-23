@@ -25,6 +25,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use forge_llm::{ChatMessage, ChatRequest, Client, LlmError, ToolCall};
+use forge_pe::{PolicyCtx, PolicyEngine, Verdict};
 use forge_tools::{Ctx, ToolError};
 use forge_types::Config;
 
@@ -70,6 +71,12 @@ pub enum ExitReason {
     /// The message is the displayed `{err}` from that error; the full
     /// chain is preserved in `transcript.jsonl` as an `error` event.
     Errored(String),
+    /// A Policy returned a `Block` verdict at the final check (post-loop)
+    /// or repeatedly at post-checks. Carries the offending policy + reason.
+    PolicyViolation {
+        policy: String,
+        reason: String,
+    },
 }
 
 impl ExitReason {
@@ -83,6 +90,7 @@ impl ExitReason {
             Self::NoProgress => "no_progress",
             Self::Cancelled => "cancelled",
             Self::Errored(_) => "errored",
+            Self::PolicyViolation { .. } => "policy_violation",
         }
     }
 
@@ -113,6 +121,15 @@ pub struct RunInputs {
     /// `Compactor::default_pipeline()` by default; tests that don't care
     /// pass `None`.
     pub compactor: Option<Compactor>,
+    /// Policy Enforcer engine (M2). When present, every tool dispatch
+    /// goes through `check_pre` + `check_post`; the loop ends with
+    /// `PolicyViolation` if any policy blocks at `check_final`. `None`
+    /// disables enforcement (back-compat with M1 callers).
+    pub policy_engine: Option<Arc<PolicyEngine>>,
+    /// User opted into arbitrary shell commands (`--allow-shell`).
+    pub allow_shell: bool,
+    /// User opted into network-touching tools (`--allow-network`).
+    pub allow_network: bool,
 }
 
 pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
@@ -128,6 +145,9 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         cancel_signal,
         resume_from,
         compactor,
+        policy_engine,
+        allow_shell,
+        allow_network,
     } = inputs;
 
     let transcript = Transcript::create(&runs_root)?;
@@ -168,6 +188,9 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         &ckpt,
         resume_from.as_ref(),
         compactor.as_ref(),
+        policy_engine.as_deref(),
+        allow_shell,
+        allow_network,
     )
     .await;
 
@@ -222,6 +245,9 @@ async fn run_inner(
     ckpt: &CheckpointManager,
     resume_from: Option<&Checkpoint>,
     compactor: Option<&Compactor>,
+    policies: Option<&PolicyEngine>,
+    allow_shell: bool,
+    allow_network: bool,
 ) -> Result<RunOutcome, RunError> {
     let (mut history, mut iterations, mut total_tool_calls, mut total_tokens, started_at_unix_ms) =
         match resume_from {
@@ -269,39 +295,55 @@ async fn run_inner(
 
     loop {
         if cancelled.load(Ordering::SeqCst) {
-            return Ok(outcome(
+            let r = check_final_policies(
                 transcript,
                 iterations,
-                total_tool_calls,
                 ExitReason::Cancelled,
-            ));
+                policies,
+                &ctx.repo_root,
+                allow_network,
+                allow_shell,
+            )?;
+            return Ok(outcome(transcript, iterations, total_tool_calls, r));
         }
         iterations += 1;
         if iterations > max_iters_from_mode {
-            return Ok(outcome(
+            let r = check_final_policies(
                 transcript,
                 iterations - 1,
-                total_tool_calls,
                 ExitReason::MaxIterations,
-            ));
+                policies,
+                &ctx.repo_root,
+                allow_network,
+                allow_shell,
+            )?;
+            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
         }
         if started.elapsed()
             >= Duration::from_secs(config.budgets.max_wallclock_minutes as u64 * 60)
         {
-            return Ok(outcome(
+            let r = check_final_policies(
                 transcript,
                 iterations - 1,
-                total_tool_calls,
                 ExitReason::MaxWallclock,
-            ));
+                policies,
+                &ctx.repo_root,
+                allow_network,
+                allow_shell,
+            )?;
+            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
         }
         if total_tokens >= config.budgets.max_tokens_per_task {
-            return Ok(outcome(
+            let r = check_final_policies(
                 transcript,
                 iterations - 1,
-                total_tool_calls,
                 ExitReason::MaxTokens,
-            ));
+                policies,
+                &ctx.repo_root,
+                allow_network,
+                allow_shell,
+            )?;
+            return Ok(outcome(transcript, iterations - 1, total_tool_calls, r));
         }
 
         // Compact history before the LLM call so dedup/pin reshape the
@@ -436,21 +478,63 @@ async fn run_inner(
                     name: tc.name.clone(),
                     args: tc.args.clone(),
                 })?;
+
+                // Policy pre-check. A Block here skips the tool entirely
+                // and reports a synthetic Role::Tool message so the LLM
+                // sees the refusal in its next turn.
+                if let Some(pe) = policies {
+                    let pctx = PolicyCtx {
+                        repo_root: &ctx.repo_root,
+                        iter: iterations,
+                        allow_network,
+                        allow_shell,
+                    };
+                    let verdicts = pe.check_pre(&pctx, &tc.name, &tc.args);
+                    let mut blocked_by: Option<(String, String)> = None;
+                    for (policy, v) in &verdicts {
+                        transcript.log(&TranscriptEvent::PolicyViolation {
+                            iter: iterations,
+                            phase: "pre".into(),
+                            policy: policy.clone(),
+                            severity: if v.is_block() { "block" } else { "warn" }.into(),
+                            tool_id: tc.name.clone(),
+                            reason: v.reason().to_string(),
+                        })?;
+                        if v.is_block() && blocked_by.is_none() {
+                            blocked_by = Some((policy.clone(), v.reason().to_string()));
+                        }
+                    }
+                    if let Some((policy, reason)) = blocked_by {
+                        let msg = format!("policy '{policy}' blocked: {reason}");
+                        history.push(ChatMessage::tool(tc.id.clone(), msg.clone()));
+                        transcript.log(&TranscriptEvent::ToolResult {
+                            iter: iterations,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            ok: false,
+                            output: json!({ "error": msg }),
+                            duration_ms: 0,
+                        })?;
+                        total_tool_calls -= 1;
+                        continue;
+                    }
+                }
+
                 let t0 = Instant::now();
                 let result = router.invoke(&tc.name, tc.args.clone(), ctx).await;
                 let ms = t0.elapsed().as_millis() as u64;
-                let (ok, output, tool_msg) = match result {
+                let (ok, output, tool_msg) = match &result {
                     Ok(v) => {
                         let msg = truncate_for_llm(
-                            &serde_json::to_string(&v).unwrap_or_default(),
+                            &serde_json::to_string(v).unwrap_or_default(),
                             TOOL_OUTPUT_LIMIT,
                         );
-                        (true, v, msg)
+                        (true, v.clone(), msg)
                     }
                     Err(e) => (
                         false,
                         json!({ "error": e.to_string() }),
-                        tool_error_message(&e),
+                        tool_error_message(e),
                     ),
                 };
                 renderer.on_tool_result(&tc.name, ok, ms);
@@ -468,6 +552,35 @@ async fn run_inner(
                     }
                 }
                 history.push(ChatMessage::tool(tc.id.clone(), tool_msg));
+
+                // Policy post-check. A Block here is logged + appended to
+                // history as a synthetic warning, but does NOT abort the
+                // loop on its own — that's `check_final`'s job at exit.
+                if let Some(pe) = policies {
+                    let pctx = PolicyCtx {
+                        repo_root: &ctx.repo_root,
+                        iter: iterations,
+                        allow_network,
+                        allow_shell,
+                    };
+                    let verdicts = pe.check_post(&pctx, &tc.name, &tc.args, &result);
+                    for (policy, v) in &verdicts {
+                        transcript.log(&TranscriptEvent::PolicyViolation {
+                            iter: iterations,
+                            phase: "post".into(),
+                            policy: policy.clone(),
+                            severity: if v.is_block() { "block" } else { "warn" }.into(),
+                            tool_id: tc.name.clone(),
+                            reason: v.reason().to_string(),
+                        })?;
+                        if v.is_block() {
+                            history.push(ChatMessage::tool(
+                                format!("policy_post_{}", tc.id),
+                                format!("policy '{policy}' flagged this result: {}", v.reason()),
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -488,29 +601,23 @@ async fn run_inner(
 
         match end_state {
             IterEnd::Continue => {}
-            IterEnd::Done => {
-                return Ok(outcome(
+            IterEnd::Done | IterEnd::NoProgress | IterEnd::MaxToolCalls => {
+                let base = match &end_state {
+                    IterEnd::Done => ExitReason::Done,
+                    IterEnd::NoProgress => ExitReason::NoProgress,
+                    IterEnd::MaxToolCalls => ExitReason::MaxToolCalls,
+                    IterEnd::Continue => unreachable!(),
+                };
+                let r = check_final_policies(
                     transcript,
                     iterations,
-                    total_tool_calls,
-                    ExitReason::Done,
-                ));
-            }
-            IterEnd::NoProgress => {
-                return Ok(outcome(
-                    transcript,
-                    iterations,
-                    total_tool_calls,
-                    ExitReason::NoProgress,
-                ));
-            }
-            IterEnd::MaxToolCalls => {
-                return Ok(outcome(
-                    transcript,
-                    iterations,
-                    total_tool_calls,
-                    ExitReason::MaxToolCalls,
-                ));
+                    base,
+                    policies,
+                    &ctx.repo_root,
+                    allow_network,
+                    allow_shell,
+                )?;
+                return Ok(outcome(transcript, iterations, total_tool_calls, r));
             }
         }
     }
@@ -543,6 +650,53 @@ fn is_done(content: &str, marker: &str) -> bool {
         .next_back()
         .map(|tok| tok == marker)
         .unwrap_or(false)
+}
+
+/// Run every registered policy's `check_final` and override `reason` if any
+/// of them blocks. Logs each non-Allow verdict to the transcript.
+fn check_final_policies(
+    transcript: &Transcript,
+    iter: u32,
+    reason: ExitReason,
+    policies: Option<&PolicyEngine>,
+    repo_root: &Path,
+    allow_network: bool,
+    allow_shell: bool,
+) -> Result<ExitReason, RunError> {
+    // Errored / Cancelled outrank any policy check — we never overwrite a
+    // user cancel or a genuine LLM/IO failure with a policy reason.
+    if matches!(reason, ExitReason::Errored(_) | ExitReason::Cancelled) {
+        return Ok(reason);
+    }
+    let Some(pe) = policies else {
+        return Ok(reason);
+    };
+    let pctx = PolicyCtx {
+        repo_root,
+        iter,
+        allow_network,
+        allow_shell,
+    };
+    let mut overridden = reason.clone();
+    for (policy, v) in pe.check_final(&pctx) {
+        transcript.log(&TranscriptEvent::PolicyViolation {
+            iter,
+            phase: "final".into(),
+            policy: policy.clone(),
+            severity: if v.is_block() { "block" } else { "warn" }.into(),
+            tool_id: String::new(),
+            reason: v.reason().to_string(),
+        })?;
+        if matches!(v, Verdict::Block { .. })
+            && !matches!(overridden, ExitReason::PolicyViolation { .. })
+        {
+            overridden = ExitReason::PolicyViolation {
+                policy: policy.clone(),
+                reason: v.reason().to_string(),
+            };
+        }
+    }
+    Ok(overridden)
 }
 
 fn now_unix_ms() -> u64 {
@@ -640,6 +794,9 @@ mod tests {
             cancel_signal: None,
             resume_from: None,
             compactor: None,
+            policy_engine: None,
+            allow_shell: false,
+            allow_network: false,
         }
     }
 

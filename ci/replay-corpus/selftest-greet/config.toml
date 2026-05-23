@@ -1,0 +1,8 @@
+[model]
+profile = "laptop-cpu"
+backend_url = "http://127.0.0.1:11434"
+
+[budgets]
+max_tool_calls_per_task = 64
+max_wallclock_minutes = 30
+max_tokens_per_task = 200000

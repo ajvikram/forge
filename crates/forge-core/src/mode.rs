@@ -115,19 +115,35 @@ pub fn stub_modes() -> Vec<Mode> {
     vec![
         Mode {
             name: "Spec".into(),
-            prompt: "[Spec mode — placeholder, real prompt lands in M1]".into(),
-            allowed_tools: vec!["fs.read".into(), "fs.list".into(), "fs.grep".into()],
-            exits: vec![ExitCondition::UserApproved {
-                label: "spec".into(),
-            }],
+            prompt: SPEC_PROMPT.into(),
+            allowed_tools: vec![
+                "fs.read".into(),
+                "fs.list".into(),
+                "fs.grep".into(),
+                "code.outline".into(),
+            ],
+            exits: vec![
+                ExitCondition::DoneMarker {
+                    marker: "SPEC_OK".into(),
+                },
+                ExitCondition::MaxIterations { n: 8 },
+            ],
         },
         Mode {
             name: "Architect".into(),
-            prompt: "[Architect mode — placeholder, real prompt lands in M1]".into(),
-            allowed_tools: vec!["fs.read".into(), "fs.list".into(), "fs.grep".into()],
-            exits: vec![ExitCondition::UserApproved {
-                label: "architecture".into(),
-            }],
+            prompt: ARCHITECT_PROMPT.into(),
+            allowed_tools: vec![
+                "fs.read".into(),
+                "fs.list".into(),
+                "fs.grep".into(),
+                "code.outline".into(),
+            ],
+            exits: vec![
+                ExitCondition::DoneMarker {
+                    marker: "ARCH_OK".into(),
+                },
+                ExitCondition::MaxIterations { n: 8 },
+            ],
         },
         Mode {
             name: "Impl".into(),
@@ -137,6 +153,9 @@ pub fn stub_modes() -> Vec<Mode> {
                 "fs.write".into(),
                 "fs.list".into(),
                 "fs.grep".into(),
+                "code.outline".into(),
+                "test.run".into(),
+                "lint.run".into(),
                 "shell.exec".into(),
             ],
             exits: vec![
@@ -148,21 +167,87 @@ pub fn stub_modes() -> Vec<Mode> {
         },
         Mode {
             name: "Verify".into(),
-            prompt: "[Verify mode — placeholder, real prompt lands in M1]".into(),
-            allowed_tools: vec!["fs.read".into(), "shell.exec".into()],
-            exits: vec![ExitCondition::UserApproved {
-                label: "verify".into(),
-            }],
+            prompt: VERIFY_PROMPT.into(),
+            // Verify deliberately excludes fs.write — it cannot mutate the
+            // codebase while validating it.
+            allowed_tools: vec![
+                "fs.read".into(),
+                "fs.list".into(),
+                "fs.grep".into(),
+                "code.outline".into(),
+                "test.run".into(),
+                "lint.run".into(),
+                "shell.exec".into(),
+            ],
+            exits: vec![
+                ExitCondition::DoneMarker {
+                    marker: "VERIFIED".into(),
+                },
+                ExitCondition::MaxIterations { n: 8 },
+            ],
         },
     ]
 }
 
-const IMPL_PROMPT: &str = "You are a local coding agent operating inside a Rust project. \
-Tools available: {tools}. \
-Use them to inspect and modify the repository. \
-Task: {task}\n\n\
-When you have completed the task, reply with the single token DONE on its own line. \
-Do not reply DONE if you still need to call a tool.";
+const SPEC_PROMPT: &str = "You are the SPEC step of a coding agent.
+
+Tools available: {tools}.
+
+Task from the user: {task}
+
+Your job is NOT to write code. Your job is to draft a numbered list of \
+what the change must look like, end-state described. Keep it terse \
+(2-6 items). Use the tools above (fs.read, fs.list, fs.grep, \
+code.outline) to ground yourself in the existing code first if needed.
+
+If the task is ambiguous, ask one clarifying question (a single line \
+starting with `?`) and stop.
+
+When the spec is ready, end your message with the single token SPEC_OK \
+on its own line.";
+
+const ARCHITECT_PROMPT: &str = "You are the ARCHITECT step of a coding agent.
+
+Tools available: {tools}.
+
+The user's task: {task}
+
+The SPEC has been approved (see prior messages). Now draft a short \
+implementation plan: which files you will touch, which new functions / \
+structs / modules you will add, which tests you will write. Still no \
+code — names + line-range targets are enough.
+
+Use code.outline and fs.read to ground the plan in the actual file \
+structure. Keep it terse.
+
+When the plan is ready, end with the single token ARCH_OK on its own \
+line.";
+
+const IMPL_PROMPT: &str = "You are a local coding agent operating inside a project.
+Tools available: {tools}.
+
+Task: {task}
+
+Inspect the repository and make the change. Use fs.read / fs.list / \
+code.outline before editing. Use test.run to confirm changes compile \
+and pass tests; use lint.run to confirm style. When the task is \
+complete AND the tests pass AND lint is clean, reply with the single \
+token DONE on its own line. Do not reply DONE while you still need \
+to call a tool.";
+
+const VERIFY_PROMPT: &str = "You are the VERIFY step of a coding agent.
+
+Tools available: {tools}.  Notice: you CANNOT call fs.write — verify \
+mode is read-only by design.
+
+The IMPL step finished and claimed DONE. Confirm independently:
+  1. Run test.run and check it passes.
+  2. Run lint.run and check it passes.
+  3. Spot-check the changed files (fs.read or code.outline).
+
+If everything passes, end with the single token VERIFIED on its own \
+line. If something is broken, describe it and end the message — the \
+loop will route back to IMPL.";
 
 #[cfg(test)]
 mod tests {
