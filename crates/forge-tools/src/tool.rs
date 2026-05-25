@@ -51,15 +51,22 @@ impl Ctx {
     }
 }
 
-/// What capabilities a tool requires. M0 doesn't enforce these (the router
-/// runs in stub mode), but tools declare them so M1's Policy Enforcer has
-/// something to check against.
+/// What capabilities a tool requires. The router consults these when the
+/// Policy Enforcer is active; new bits should be added here AND have a
+/// matching boundary policy in `forge-pe::policies`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permissions {
     pub fs_read: bool,
     pub fs_write: bool,
     pub shell: bool,
     pub network: bool,
+    /// Tool publishes a change visible to other humans (PR open/comment/
+    /// review/merge, issue create/comment). Gated by `--allow-pr-write`.
+    pub pr_write: bool,
+    /// Tool can destroy local or remote git state irreversibly
+    /// (reset --hard, push --force, branch -D, PR merge that deletes a
+    /// branch). Gated by `--allow-dangerous-git`.
+    pub dangerous_git: bool,
 }
 
 impl Permissions {
@@ -68,6 +75,8 @@ impl Permissions {
         fs_write: false,
         shell: false,
         network: false,
+        pr_write: false,
+        dangerous_git: false,
     };
 
     pub fn fs_read() -> Self {
@@ -88,6 +97,53 @@ impl Permissions {
             shell: true,
             fs_read: true,
             ..Self::NONE
+        }
+    }
+    pub fn network() -> Self {
+        Self {
+            network: true,
+            ..Self::NONE
+        }
+    }
+    /// Local-git tool that mutates working tree, index, or refs but
+    /// stays within the repo (commit, add, checkout, branch-create).
+    pub fn git_write() -> Self {
+        Self {
+            fs_read: true,
+            fs_write: true,
+            shell: true,
+            ..Self::NONE
+        }
+    }
+    /// Remote-git tool (push, fetch, pull, gh.pr.view, etc.).
+    pub fn git_network() -> Self {
+        Self {
+            fs_read: true,
+            shell: true,
+            network: true,
+            ..Self::NONE
+        }
+    }
+    /// Tool that surfaces a change to other humans (gh.pr.create / .comment
+    /// / .review). Implies network.
+    pub fn pr_write() -> Self {
+        Self {
+            fs_read: true,
+            shell: true,
+            network: true,
+            pr_write: true,
+            ..Self::NONE
+        }
+    }
+    /// Tool that can destroy git state irreversibly. Implies the above.
+    pub fn dangerous_git() -> Self {
+        Self {
+            fs_read: true,
+            fs_write: true,
+            shell: true,
+            network: true,
+            pr_write: true,
+            dangerous_git: true,
         }
     }
 }

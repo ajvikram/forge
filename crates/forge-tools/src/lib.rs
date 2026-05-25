@@ -21,6 +21,8 @@ mod tool;
 pub mod browser;
 pub mod code;
 pub mod fs;
+pub mod gh;
+pub mod git;
 pub mod github;
 pub mod lint;
 pub mod search;
@@ -43,6 +45,19 @@ pub const DEFAULT_ENABLED_TOOLS: &[&str] = &[
     "code.search",
     "test.run",
     "lint.run",
+    // Local git — read-only, no network, no destructive ops.
+    "git.status",
+    "git.diff",
+    "git.log",
+    "git.show",
+    "git.blame",
+    "git.branch",
+    // Local git — mutates working tree / index / refs but stays local
+    // and non-destructive. (Destructive ops live in DANGEROUS_GIT_TOOL_IDS.)
+    "git.add",
+    "git.commit",
+    "git.checkout",
+    "git.stash",
 ];
 
 /// IDs that are explicitly **never** registered through the normal CLI
@@ -63,6 +78,47 @@ pub const NETWORK_TOOL_IDS: &[&str] = &[
     "browser.navigate",
     "browser.content",
     "code.search.github",
+    // git over the wire
+    "git.push",
+    "git.fetch",
+    "git.pull",
+    // GitHub REST / gh CLI
+    "gh.pr.list",
+    "gh.pr.view",
+    "gh.pr.diff",
+    "gh.pr.checks",
+    "gh.pr.create",
+    "gh.pr.comment",
+    "gh.pr.review",
+    "gh.pr.merge",
+    "gh.issue.list",
+    "gh.issue.view",
+    "gh.issue.create",
+    "gh.issue.comment",
+    "gh.run.view",
+];
+
+/// IDs of tools whose effect is visible to other humans on GitHub
+/// (PR/issue create, comment, review, merge). PE5 blocks these unless
+/// `--allow-pr-write` is set. All entries here MUST also appear in
+/// [`NETWORK_TOOL_IDS`] (you can't publish without the wire).
+pub const PR_WRITE_TOOL_IDS: &[&str] = &[
+    "gh.pr.create",
+    "gh.pr.comment",
+    "gh.pr.review",
+    "gh.pr.merge",
+    "gh.issue.create",
+    "gh.issue.comment",
+];
+
+/// IDs of tools that can destroy git state irreversibly. PE6 blocks
+/// these unless `--allow-dangerous-git` is set. They additionally need
+/// `--allow-network` if remote, and `--allow-pr-write` if they publish.
+pub const DANGEROUS_GIT_TOOL_IDS: &[&str] = &[
+    "git.reset",
+    "git.push.force",
+    "git.branch.delete",
+    "gh.pr.merge",
 ];
 
 /// True if `id` is on [`M0_FORBIDDEN_TOOLS`]. Use this as a defensive check
@@ -95,5 +151,43 @@ mod lockdown_tests {
             assert!(!is_forbidden_in_m0(id), "{id} flagged as forbidden");
         }
         assert!(!is_forbidden_in_m0("fs.read"));
+    }
+
+    /// Every PR-write tool also requires network. PE5 is a *stronger*
+    /// gate than PE4 — it must never be reachable without also passing PE4.
+    #[test]
+    fn pr_write_tools_are_all_network_tools() {
+        for id in PR_WRITE_TOOL_IDS {
+            assert!(
+                NETWORK_TOOL_IDS.contains(id),
+                "{id} is on PR_WRITE_TOOL_IDS but missing from NETWORK_TOOL_IDS"
+            );
+        }
+    }
+
+    /// No destructive tool may be on the default-enabled list — a fresh
+    /// invocation of `forge do` must never be able to call `git.reset`
+    /// or `gh.pr.merge` without the user explicitly passing the flag.
+    #[test]
+    fn dangerous_tools_excluded_from_default_enabled() {
+        for id in DANGEROUS_GIT_TOOL_IDS {
+            assert!(
+                !DEFAULT_ENABLED_TOOLS.contains(id),
+                "{id} is destructive but appears on DEFAULT_ENABLED_TOOLS"
+            );
+        }
+    }
+
+    /// Read/write/dangerous lists must be disjoint w.r.t. write+dangerous
+    /// (a destructive tool is not just a normal write). And no tool may
+    /// appear on both PR_WRITE and DANGEROUS_GIT *unless* it is genuinely
+    /// both — that's currently only `gh.pr.merge`.
+    #[test]
+    fn pr_write_and_dangerous_overlap_is_intentional() {
+        let overlap: Vec<&&str> = PR_WRITE_TOOL_IDS
+            .iter()
+            .filter(|id| DANGEROUS_GIT_TOOL_IDS.contains(id))
+            .collect();
+        assert_eq!(overlap, vec![&"gh.pr.merge"], "unexpected overlap: {overlap:?}");
     }
 }

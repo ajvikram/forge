@@ -17,6 +17,14 @@
 //!   Blocks every tool whose `Permissions::network` is true unless
 //!   `allow_network` is set on the engine. Independent of which specific
 //!   network tools exist; you flip one bit to disable the entire surface.
+//! - **PE5 — pr-write boundary** ([`policies::PrWriteBoundaryPolicy`]).
+//!   Same shape as PE4, but for tools that publish a change visible to
+//!   other humans (PR create/comment/review/merge). Gated by
+//!   `--allow-pr-write`.
+//! - **PE6 — dangerous-git boundary** ([`policies::DangerousGitBoundaryPolicy`]).
+//!   Same shape as PE4, but for tools that can destroy git state
+//!   irreversibly (reset --hard, push --force, branch -D, merge that
+//!   deletes a branch). Gated by `--allow-dangerous-git`.
 
 pub mod policies;
 
@@ -37,6 +45,12 @@ pub struct PolicyCtx<'a> {
     pub allow_network: bool,
     /// True if the user passed `--allow-shell` (arbitrary commands).
     pub allow_shell: bool,
+    /// True if the user passed `--allow-pr-write` (PR/issue create, comment,
+    /// review, merge — anything that publishes to the GitHub UI).
+    pub allow_pr_write: bool,
+    /// True if the user passed `--allow-dangerous-git` (reset --hard,
+    /// push --force, branch -D, PR merge with branch deletion).
+    pub allow_dangerous_git: bool,
 }
 
 /// What a policy says about a tool invocation.
@@ -200,6 +214,8 @@ mod tests {
             iter: 0,
             allow_network: false,
             allow_shell: false,
+            allow_pr_write: false,
+            allow_dangerous_git: false,
         }
     }
 

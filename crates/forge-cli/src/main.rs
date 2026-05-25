@@ -22,7 +22,10 @@ use forge_llm::{
     ScriptedClient, ToolCall, Usage,
 };
 use forge_pe::{
-    policies::{NetworkBoundaryPolicy, ShellAllowlistPolicy, SyntaxOnDiskPolicy, TestFirstPolicy},
+    policies::{
+        DangerousGitBoundaryPolicy, NetworkBoundaryPolicy, PrWriteBoundaryPolicy,
+        ShellAllowlistPolicy, SyntaxOnDiskPolicy, TestFirstPolicy,
+    },
     PolicyEngine,
 };
 use forge_store::{MemoTool, SqliteCache, SqliteEpisodeStore, SqliteStore, ToolCache};
@@ -30,13 +33,23 @@ use forge_tools::{
     browser::{BrowserContent, BrowserNavigate},
     code::CodeOutline,
     fs::{FsGrep, FsList, FsPatch, FsRead, FsWrite},
+    gh::{
+        GhIssueComment, GhIssueCreate, GhIssueView, GhPrChecks, GhPrComment, GhPrCreate,
+        GhPrDiff, GhPrList, GhPrMerge, GhPrReview, GhPrView, GhRunView,
+    },
+    git::{
+        GitAdd, GitBlame, GitBranch, GitBranchDelete, GitCheckout, GitCommit, GitDiff,
+        GitFetch, GitLog, GitPull, GitPush, GitPushForce, GitReset, GitShow, GitStash,
+        GitStatus,
+    },
     github::GitHubCodeSearch,
     is_forbidden_in_m0,
     lint::LintRun,
     shell::{SandboxConfig, ShellExec},
     test::TestRun,
     web::{WebFetch, WebSearch},
-    DEFAULT_ENABLED_TOOLS, NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS,
+    DANGEROUS_GIT_TOOL_IDS as TOOLS_DANGEROUS_GIT_IDS, DEFAULT_ENABLED_TOOLS,
+    NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS, PR_WRITE_TOOL_IDS as TOOLS_PR_WRITE_IDS,
 };
 use forge_types::{Config, ConfigOverrides, LlmBackend, ModelProfile};
 
@@ -87,6 +100,15 @@ enum Command {
         /// Allow tools that touch the network (web.search etc.).
         #[arg(long)]
         allow_network: bool,
+        /// Allow tools that publish to GitHub (PR/issue create, comment,
+        /// review, merge). Implies a stronger opt-in than --allow-network.
+        #[arg(long)]
+        allow_pr_write: bool,
+        /// Allow git operations that destroy state irreversibly
+        /// (reset --hard, push --force, branch -D, PR merge with branch
+        /// deletion).
+        #[arg(long)]
+        allow_dangerous_git: bool,
         /// Skip episodic-memory retrieval + recording for this run.
         #[arg(long)]
         no_memory: bool,
@@ -139,6 +161,15 @@ enum Command {
         /// Allow tools that touch the network (web.search etc.).
         #[arg(long)]
         allow_network: bool,
+        /// Allow tools that publish to GitHub (PR/issue create, comment,
+        /// review, merge). Implies a stronger opt-in than --allow-network.
+        #[arg(long)]
+        allow_pr_write: bool,
+        /// Allow git operations that destroy state irreversibly
+        /// (reset --hard, push --force, branch -D, PR merge with branch
+        /// deletion).
+        #[arg(long)]
+        allow_dangerous_git: bool,
         /// Skip episodic-memory retrieval + recording for this run.
         #[arg(long)]
         no_memory: bool,
@@ -171,6 +202,15 @@ enum Command {
         /// Allow tools that touch the network (web.search etc.).
         #[arg(long)]
         allow_network: bool,
+        /// Allow tools that publish to GitHub (PR/issue create, comment,
+        /// review, merge). Implies a stronger opt-in than --allow-network.
+        #[arg(long)]
+        allow_pr_write: bool,
+        /// Allow git operations that destroy state irreversibly
+        /// (reset --hard, push --force, branch -D, PR merge with branch
+        /// deletion).
+        #[arg(long)]
+        allow_dangerous_git: bool,
         /// Skip episodic-memory retrieval + recording for this run.
         #[arg(long)]
         no_memory: bool,
@@ -294,9 +334,12 @@ fn build_llm_client(cfg: &Config) -> Result<Arc<dyn Client>> {
 /// `mcp_tools` are external tools discovered from MCP servers. They're
 /// registered with their `mcp.<server>.<name>` ids, bypassing the
 /// builtin allow-list checks.
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     allow_shell: bool,
     allow_network: bool,
+    allow_pr_write: bool,
+    allow_dangerous_git: bool,
     sandbox: Option<&str>,
     cache: Option<Arc<dyn ToolCache>>,
     mcp_tools: Vec<Arc<dyn forge_tools::Tool>>,
@@ -316,6 +359,20 @@ fn build_router(
         ("code.outline", Arc::new(CodeOutline)),
         ("test.run", Arc::new(TestRun)),
         ("lint.run", Arc::new(LintRun)),
+        // Local git read (no mutation, no network).
+        ("git.status", Arc::new(GitStatus)),
+        ("git.diff", Arc::new(GitDiff)),
+        ("git.log", Arc::new(GitLog)),
+        ("git.show", Arc::new(GitShow)),
+        ("git.blame", Arc::new(GitBlame)),
+        // Local git write (mutates worktree/index/refs, stays local,
+        // non-destructive). Destructive ops live under DANGEROUS_GIT_TOOL_IDS
+        // and are registered separately below.
+        ("git.branch", Arc::new(GitBranch)),
+        ("git.add", Arc::new(GitAdd)),
+        ("git.commit", Arc::new(GitCommit)),
+        ("git.checkout", Arc::new(GitCheckout)),
+        ("git.stash", Arc::new(GitStash)),
         (
             "shell.exec",
             Arc::new({
@@ -347,6 +404,41 @@ fn build_router(
                 tracing::warn!(err = %e, "skipping code.search.github registration");
             }
         }
+        // git over the wire.
+        tools.push(("git.push", Arc::new(GitPush)));
+        tools.push(("git.fetch", Arc::new(GitFetch)));
+        tools.push(("git.pull", Arc::new(GitPull)));
+        // GitHub workflow reads.
+        tools.push(("gh.pr.view", Arc::new(GhPrView::default())));
+        tools.push(("gh.pr.list", Arc::new(GhPrList::default())));
+        tools.push(("gh.pr.diff", Arc::new(GhPrDiff::default())));
+        tools.push(("gh.pr.checks", Arc::new(GhPrChecks::default())));
+        tools.push(("gh.issue.view", Arc::new(GhIssueView::default())));
+        tools.push(("gh.run.view", Arc::new(GhRunView::default())));
+        // PE5 gates publishing tools; we still only put them in the
+        // catalog when the user opted into pr_write, so the model can't
+        // even propose calling them otherwise.
+        if allow_pr_write {
+            tools.push(("gh.pr.create", Arc::new(GhPrCreate::default())));
+            tools.push(("gh.pr.comment", Arc::new(GhPrComment::default())));
+            tools.push(("gh.pr.review", Arc::new(GhPrReview::default())));
+            tools.push(("gh.issue.create", Arc::new(GhIssueCreate::default())));
+            tools.push(("gh.issue.comment", Arc::new(GhIssueComment::default())));
+        }
+        // Destructive remote ops require --allow-dangerous-git on top.
+        // gh.pr.merge sits at the intersection of pr_write + dangerous_git.
+        if allow_dangerous_git {
+            tools.push(("git.push.force", Arc::new(GitPushForce)));
+            if allow_pr_write {
+                tools.push(("gh.pr.merge", Arc::new(GhPrMerge::default())));
+            }
+        }
+    }
+    // Destructive local-only ops (no network needed): gated solely by
+    // --allow-dangerous-git.
+    if allow_dangerous_git {
+        tools.push(("git.reset", Arc::new(GitReset)));
+        tools.push(("git.branch.delete", Arc::new(GitBranchDelete)));
     }
     if let Some(emb) = embedder {
         tools.push((
@@ -360,8 +452,10 @@ fn build_router(
             "tried to register forbidden tool: {id}"
         );
         debug_assert!(
-            NETWORK_TOOL_IDS.contains(&id) || DEFAULT_ENABLED_TOOLS.contains(&id),
-            "{id} not on DEFAULT_ENABLED_TOOLS"
+            NETWORK_TOOL_IDS.contains(&id)
+                || DEFAULT_ENABLED_TOOLS.contains(&id)
+                || DANGEROUS_GIT_TOOL_IDS.contains(&id),
+            "{id} not on any tool-id list (DEFAULT_ENABLED / NETWORK / DANGEROUS_GIT)"
         );
         let registered: Arc<dyn forge_tools::Tool> = match cache {
             Some(ref c) => Arc::new(MemoTool::new(tool, c.clone())),
@@ -384,23 +478,31 @@ fn build_router(
     r
 }
 
-/// Build the default M2 policy engine: PE1 (syntax on disk) + PE2 (test-
-/// first, window=3) + PE3 (shell allowlist) + PE4 (network boundary).
-/// `network_tool_ids` is the list of tools currently registered that
-/// require network — keep it in sync with `build_router` when network
-/// tools land.
-fn default_policy_engine(network_tool_ids: &'static [&'static str]) -> Arc<PolicyEngine> {
+/// Build the default policy engine: PE1 (syntax on disk) + PE2 (test-
+/// first, window=3) + PE3 (shell allowlist) + PE4 (network boundary) +
+/// PE5 (pr-write boundary) + PE6 (dangerous-git boundary). The four ID
+/// lists must agree with the corresponding `*_TOOL_IDS` constants in
+/// `forge_tools`; the lockdown tests catch drift.
+fn default_policy_engine(
+    network_tool_ids: &'static [&'static str],
+    pr_write_tool_ids: &'static [&'static str],
+    dangerous_tool_ids: &'static [&'static str],
+) -> Arc<PolicyEngine> {
     let mut pe = PolicyEngine::new();
     pe.register(Arc::new(SyntaxOnDiskPolicy));
     pe.register(Arc::new(TestFirstPolicy::new(3)));
     pe.register(Arc::new(ShellAllowlistPolicy::default_m0()));
     pe.register(Arc::new(NetworkBoundaryPolicy::new(network_tool_ids)));
+    pe.register(Arc::new(PrWriteBoundaryPolicy::new(pr_write_tool_ids)));
+    pe.register(Arc::new(DangerousGitBoundaryPolicy::new(dangerous_tool_ids)));
     Arc::new(pe)
 }
 
 /// Tools registered through `build_router` that require network. Shared
 /// with PE4 so the runtime gate and the registration list can't drift.
 const NETWORK_TOOL_IDS: &[&str] = TOOLS_NETWORK_IDS;
+const PR_WRITE_TOOL_IDS: &[&str] = TOOLS_PR_WRITE_IDS;
+const DANGEROUS_GIT_TOOL_IDS: &[&str] = TOOLS_DANGEROUS_GIT_IDS;
 
 /// Default embedding model. Override at runtime via `FORGE_EMBED_MODEL`.
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
@@ -441,6 +543,8 @@ async fn cmd_do(
     task: &str,
     allow_shell: bool,
     allow_network: bool,
+    allow_pr_write: bool,
+    allow_dangerous_git: bool,
     no_memory: bool,
     sandbox: Option<&str>,
     full_pipeline: bool,
@@ -490,6 +594,8 @@ async fn cmd_do(
     let router = Arc::new(build_router(
         allow_shell,
         allow_network,
+        allow_pr_write,
+        allow_dangerous_git,
         sandbox,
         Some(cache),
         mcp_tools,
@@ -538,9 +644,11 @@ async fn cmd_do(
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
         allow_shell,
         allow_network,
+        allow_pr_write,
+        allow_dangerous_git,
         memory,
         summarizer,
         full_pipeline,
@@ -581,6 +689,8 @@ async fn cmd_resume_or_fork(
     quiet: bool,
     allow_shell: bool,
     allow_network: bool,
+    allow_pr_write: bool,
+    allow_dangerous_git: bool,
     no_memory: bool,
     label: &str,
 ) -> Result<()> {
@@ -638,6 +748,8 @@ async fn cmd_resume_or_fork(
     let router = Arc::new(build_router(
         allow_shell,
         allow_network,
+        allow_pr_write,
+        allow_dangerous_git,
         None,
         Some(cache),
         mcp_tools,
@@ -676,9 +788,11 @@ async fn cmd_resume_or_fork(
         cancel_signal: None,
         resume_from: Some(ck),
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
         allow_shell,
         allow_network,
+        allow_pr_write,
+        allow_dangerous_git,
         memory,
         summarizer,
         full_pipeline: false,
@@ -738,7 +852,9 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
     );
 
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(false, false, None, Some(cache), vec![], None));
+    let router = Arc::new(build_router(
+        false, false, false, false, None, Some(cache), vec![], None,
+    ));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -757,9 +873,11 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
         allow_shell: false,
         allow_network: false,
+        allow_pr_write: false,
+        allow_dangerous_git: false,
         memory: None,
         summarizer: None,
         full_pipeline: false,
@@ -950,6 +1068,8 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     let router = Arc::new(build_router(
         false,
         false,
+        false,
+        false,
         None,
         Some(cache.clone()),
         vec![],
@@ -968,9 +1088,11 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
         allow_shell: false,
         allow_network: false,
+        allow_pr_write: false,
+        allow_dangerous_git: false,
         memory: None,
         summarizer: None,
         full_pipeline: false,
@@ -1091,6 +1213,8 @@ async fn run(cli: Cli) -> Result<()> {
             task,
             allow_shell,
             allow_network,
+            allow_pr_write,
+            allow_dangerous_git,
             no_memory,
             sandbox,
             full_pipeline,
@@ -1103,6 +1227,8 @@ async fn run(cli: Cli) -> Result<()> {
                 task,
                 *allow_shell,
                 *allow_network,
+                *allow_pr_write,
+                *allow_dangerous_git,
                 *no_memory,
                 sandbox.as_deref(),
                 *full_pipeline,
@@ -1129,6 +1255,8 @@ async fn run(cli: Cli) -> Result<()> {
             quiet,
             allow_shell,
             allow_network,
+            allow_pr_write,
+            allow_dangerous_git,
             no_memory,
         } => {
             cmd_resume_or_fork(
@@ -1139,6 +1267,8 @@ async fn run(cli: Cli) -> Result<()> {
                 *quiet,
                 *allow_shell,
                 *allow_network,
+                *allow_pr_write,
+                *allow_dangerous_git,
                 *no_memory,
                 "resume",
             )
@@ -1151,6 +1281,8 @@ async fn run(cli: Cli) -> Result<()> {
             quiet,
             allow_shell,
             allow_network,
+            allow_pr_write,
+            allow_dangerous_git,
             no_memory,
         } => {
             cmd_resume_or_fork(
@@ -1161,6 +1293,8 @@ async fn run(cli: Cli) -> Result<()> {
                 *quiet,
                 *allow_shell,
                 *allow_network,
+                *allow_pr_write,
+                *allow_dangerous_git,
                 *no_memory,
                 "fork",
             )

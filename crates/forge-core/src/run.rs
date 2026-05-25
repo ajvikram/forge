@@ -144,6 +144,12 @@ pub struct RunInputs {
     pub allow_shell: bool,
     /// User opted into network-touching tools (`--allow-network`).
     pub allow_network: bool,
+    /// User opted into tools that publish to GitHub (`--allow-pr-write`).
+    /// Gates PE5; layered on top of `allow_network`.
+    pub allow_pr_write: bool,
+    /// User opted into tools that can destroy git state irreversibly
+    /// (`--allow-dangerous-git`). Gates PE6.
+    pub allow_dangerous_git: bool,
     /// Episodic memory hooks. When present, the agent loop retrieves
     /// relevant past episodes before iter 1 and records this run as an
     /// episode after the loop exits. `None` disables both — same effect
@@ -180,6 +186,8 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
         policy_engine,
         allow_shell,
         allow_network,
+        allow_pr_write,
+        allow_dangerous_git,
         memory,
         summarizer,
         full_pipeline,
@@ -339,6 +347,8 @@ pub async fn run_task(inputs: RunInputs) -> Result<RunOutcome, RunError> {
             policy_engine.as_deref(),
             allow_shell,
             allow_network,
+            allow_pr_write,
+            allow_dangerous_git,
             if mode_idx == 0 {
                 combined_prefix.as_deref()
             } else {
@@ -495,6 +505,8 @@ async fn run_inner(
     policies: Option<&PolicyEngine>,
     allow_shell: bool,
     allow_network: bool,
+    allow_pr_write: bool,
+    allow_dangerous_git: bool,
     memory_prefix: Option<&str>,
     summarizer: Option<&dyn Summarizer>,
 ) -> Result<RunOutcome, RunError> {
@@ -572,6 +584,8 @@ async fn run_inner(
                 &ctx.repo_root,
                 allow_network,
                 allow_shell,
+                allow_pr_write,
+                allow_dangerous_git,
             )?;
             return Ok(outcome(
                 transcript,
@@ -591,6 +605,8 @@ async fn run_inner(
                 &ctx.repo_root,
                 allow_network,
                 allow_shell,
+                allow_pr_write,
+                allow_dangerous_git,
             )?;
             return Ok(outcome(
                 transcript,
@@ -611,6 +627,8 @@ async fn run_inner(
                 &ctx.repo_root,
                 allow_network,
                 allow_shell,
+                allow_pr_write,
+                allow_dangerous_git,
             )?;
             return Ok(outcome(
                 transcript,
@@ -629,6 +647,8 @@ async fn run_inner(
                 &ctx.repo_root,
                 allow_network,
                 allow_shell,
+                allow_pr_write,
+                allow_dangerous_git,
             )?;
             return Ok(outcome(
                 transcript,
@@ -844,6 +864,8 @@ async fn run_inner(
                         iter: iterations,
                         allow_network,
                         allow_shell,
+                        allow_pr_write,
+                        allow_dangerous_git,
                     };
                     let verdicts = pe.check_pre(&pctx, &tc.name, &tc.args);
                     let mut blocked_by: Option<(String, String)> = None;
@@ -980,6 +1002,8 @@ async fn run_inner(
                         iter: iterations,
                         allow_network,
                         allow_shell,
+                        allow_pr_write,
+                        allow_dangerous_git,
                     };
                     let verdicts = pe.check_post(&pctx, &tc.name, &tc.args, result);
                     for (policy, v) in &verdicts {
@@ -1086,6 +1110,8 @@ async fn run_inner(
                     &ctx.repo_root,
                     allow_network,
                     allow_shell,
+                    allow_pr_write,
+                    allow_dangerous_git,
                 )?;
                 return Ok(outcome(
                     transcript,
@@ -1116,6 +1142,8 @@ async fn run_inner(
                     &ctx.repo_root,
                     allow_network,
                     allow_shell,
+                    allow_pr_write,
+                    allow_dangerous_git,
                 )?;
                 // T57: if check_final overrode a "clean exit" (Done /
                 // NoProgress) into a PolicyViolation, give the model one
@@ -1314,6 +1342,7 @@ fn is_test_run_green(content: &str) -> bool {
 
 /// Run every registered policy's `check_final` and override `reason` if any
 /// of them blocks. Logs each non-Allow verdict to the transcript.
+#[allow(clippy::too_many_arguments)]
 fn check_final_policies(
     transcript: &Transcript,
     iter: u32,
@@ -1322,6 +1351,8 @@ fn check_final_policies(
     repo_root: &Path,
     allow_network: bool,
     allow_shell: bool,
+    allow_pr_write: bool,
+    allow_dangerous_git: bool,
 ) -> Result<ExitReason, RunError> {
     // Errored / Cancelled outrank any policy check — we never overwrite a
     // user cancel or a genuine LLM/IO failure with a policy reason.
@@ -1336,6 +1367,8 @@ fn check_final_policies(
         iter,
         allow_network,
         allow_shell,
+        allow_pr_write,
+        allow_dangerous_git,
     };
     let mut overridden = reason.clone();
     for (policy, v) in pe.check_final(&pctx) {
@@ -1464,6 +1497,8 @@ mod tests {
             policy_engine: None,
             allow_shell: false,
             allow_network: false,
+            allow_pr_write: false,
+            allow_dangerous_git: false,
             memory: None,
             summarizer: None,
             full_pipeline: false,
