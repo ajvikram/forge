@@ -1,0 +1,46 @@
+{
+  "snippets": [
+    {
+      "id": "python-type-hints-fn",
+      "title": "Function with type hints and docstring",
+      "tags": ["def", "function", "type", "hint", "str", "greet", "hello"],
+      "body": "def greet(name: str) -> str:\n    \"\"\"Return a greeting for the named person.\"\"\"\n    return f\"hello, {name}\"\n",
+      "source": "PEP 484"
+    },
+    {
+      "id": "python-dataclass",
+      "title": "Dataclass with default values",
+      "tags": ["dataclass", "class", "default", "field", "counter", "increment"],
+      "body": "from dataclasses import dataclass\n\n@dataclass\nclass Counter:\n    count: int = 0\n\n    def increment(self) -> None:\n        self.count += 1\n",
+      "source": "PEP 557"
+    },
+    {
+      "id": "python-pytest-test",
+      "title": "Pytest function-style unit test",
+      "tags": ["pytest", "test", "assert", "unit"],
+      "body": "def test_counter_increments():\n    c = Counter()\n    c.increment()\n    c.increment()\n    assert c.count == 2\n",
+      "source": "pytest docs"
+    },
+    {
+      "id": "python-try-except",
+      "title": "Try/except with specific exception types",
+      "tags": ["try", "except", "error", "exception", "raise", "file"],
+      "body": "from pathlib import Path\n\ndef read_config(path: Path) -> str:\n    try:\n        return path.read_text()\n    except FileNotFoundError:\n        raise RuntimeError(f\"config not found: {path}\")\n",
+      "source": "Python tutorial — Errors"
+    },
+    {
+      "id": "python-pyproject-toml",
+      "title": "Minimal pyproject.toml",
+      "tags": ["pyproject", "toml", "build", "package", "setuptools"],
+      "body": "[project]\nname = \"my_pkg\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n",
+      "source": "PEP 621"
+    },
+    {
+      "id": "python-list-comprehension",
+      "title": "List comprehension with filter",
+      "tags": ["list", "comprehension", "filter", "map", "iter"],
+      "body": "def positive_doubled(nums: list[int]) -> list[int]:\n    return [n * 2 for n in nums if n > 0]\n",
+      "source": "Python tutorial — Data Structures"
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "snippets": [
+    {
+      "id": "rust-fn-greet",
+      "title": "Public function returning a static string",
+      "tags": ["fn", "function", "greet", "string", "static", "return", "pub", "hello"],
+      "body": "pub fn greet() -> &'static str {\n    \"hello, world\"\n}\n",
+      "source": "Rust by Example"
+    },
+    {
+      "id": "rust-struct-with-new",
+      "title": "Struct with new() constructor and instance methods",
+      "tags": ["struct", "new", "impl", "method", "counter", "constructor", "increment", "value"],
+      "body": "pub struct Counter {\n    count: u32,\n}\n\nimpl Counter {\n    pub fn new() -> Self {\n        Self { count: 0 }\n    }\n\n    pub fn increment(&mut self) {\n        self.count += 1;\n    }\n\n    pub fn value(&self) -> u32 {\n        self.count\n    }\n}\n",
+      "source": "Rust by Example — Structs"
+    },
+    {
+      "id": "rust-test-attribute",
+      "title": "Unit test inside the module with #[test]",
+      "tags": ["test", "tests", "assert", "unit", "cfg", "mod"],
+      "body": "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n",
+      "source": "The Rust Programming Language — Ch 11"
+    },
+    {
+      "id": "rust-result-question-mark",
+      "title": "Function returning Result with ? operator",
+      "tags": ["result", "error", "io", "anyhow", "fs", "read", "file"],
+      "body": "use std::fs;\nuse anyhow::Result;\n\npub fn read_config(path: &str) -> Result<String> {\n    let text = fs::read_to_string(path)?;\n    Ok(text)\n}\n",
+      "source": "Rust by Example — Error Handling"
+    },
+    {
+      "id": "rust-serde-derive",
+      "title": "Struct with Serde Serialize + Deserialize",
+      "tags": ["serde", "serialize", "deserialize", "json", "derive", "config"],
+      "body": "use serde::{Serialize, Deserialize};\n\n#[derive(Debug, Serialize, Deserialize)]\npub struct Config {\n    pub name: String,\n    pub port: u16,\n}\n",
+      "source": "serde-rs docs"
+    },
+    {
+      "id": "rust-cargo-toml-basic",
+      "title": "Minimal Cargo.toml for a library crate",
+      "tags": ["cargo", "toml", "package", "edition", "library", "crate"],
+      "body": "[package]\nname = \"my_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+      "source": "Cargo Book"
+    },
+    {
+      "id": "rust-iterator-collect",
+      "title": "Map + collect over a Vec",
+      "tags": ["iter", "map", "collect", "vec", "iterator"],
+      "body": "pub fn doubled(input: &[i32]) -> Vec<i32> {\n    input.iter().map(|x| x * 2).collect()\n}\n",
+      "source": "std::iter docs"
+    },
+    {
+      "id": "rust-pub-mod-wiring",
+      "title": "Wire a new sibling file into the crate via pub mod",
+      "tags": [
+        "mod",
+        "module",
+        "pub",
+        "lib",
+        "wiring",
+        "file",
+        "sibling",
+        "new",
+        "add",
+        "counter",
+        "struct",
+        "test",
+        "tests",
+        "cfg"
+      ],
+      "body": "// Adding a new file like src/counter.rs?\n// Add a `pub mod` line to src/lib.rs (or src/main.rs) so the file\n// becomes part of the crate AND its `#[test]` functions are discoverable.\n\npub mod counter;\n\n// Without this line, `src/counter.rs` exists on disk but is invisible to\n// rustc — `cargo test` will report \"0 tests run\" even when the file\n// contains #[test] functions.\n",
+      "source": "The Rust Programming Language — Ch 7 (Modules)"
+    }
+  ]
+}

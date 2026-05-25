@@ -1,0 +1,25 @@
+{
+  "snippets": [
+    {
+      "id": "kotlin-data-class",
+      "title": "Data class with default value and methods",
+      "tags": ["data", "class", "default", "constructor", "counter", "increment"],
+      "body": "data class Counter(var count: Int = 0) {\n    fun increment() { count += 1 }\n    fun value(): Int = count\n}\n",
+      "source": "Kotlin docs"
+    },
+    {
+      "id": "kotlin-kotest-test",
+      "title": "Kotest FunSpec test",
+      "tags": ["test", "kotest", "assert", "unit", "funspec"],
+      "body": "import io.kotest.core.spec.style.FunSpec\nimport io.kotest.matchers.shouldBe\n\nclass CounterTest : FunSpec({\n    test(\"increments twice\") {\n        val c = Counter()\n        c.increment()\n        c.increment()\n        c.value() shouldBe 2\n    }\n})\n",
+      "source": "Kotest docs"
+    },
+    {
+      "id": "kotlin-build-gradle-kts",
+      "title": "Minimal build.gradle.kts with Kotest",
+      "tags": ["gradle", "kts", "build", "package", "kotest"],
+      "body": "plugins {\n    kotlin(\"jvm\") version \"2.0.0\"\n}\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(\"io.kotest:kotest-runner-junit5:5.9.0\")\n}\n\ntasks.test {\n    useJUnitPlatform()\n}\n",
+      "source": "Kotlin Gradle plugin docs"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ pub mod compact;
 pub mod episodes;
 pub mod hw;
 pub mod init;
+pub mod lang_pack;
 pub mod mode;
 pub mod render;
 pub mod replay;
@@ -19,7 +20,8 @@ pub use checkpoint::{
 pub use compact::{
     estimate_tokens, Compaction, CompactionConfig, Compactor, LlmSummarizer, Summarizer,
 };
-pub use render::{QuietRenderer, Renderer, StdoutRenderer};
+pub use lang_pack::{detect_language, LanguagePack, Snippet as LangPackSnippet};
+pub use render::{QuietRenderer, Renderer, StdoutRenderer, StreamingTokenFilter};
 pub use router::ToolRouter;
 pub use run::{run_task, RunError, RunOutcome};
 pub use transcript::{Transcript, TranscriptEvent};

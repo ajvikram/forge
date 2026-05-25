@@ -1,0 +1,32 @@
+{
+  "snippets": [
+    {
+      "id": "go-fn-error",
+      "title": "Function returning (value, error)",
+      "tags": ["func", "function", "error", "return", "file", "read"],
+      "body": "package main\n\nimport (\n    \"fmt\"\n    \"os\"\n)\n\nfunc readConfig(path string) (string, error) {\n    b, err := os.ReadFile(path)\n    if err != nil {\n        return \"\", fmt.Errorf(\"read config: %w\", err)\n    }\n    return string(b), nil\n}\n",
+      "source": "Effective Go"
+    },
+    {
+      "id": "go-table-test",
+      "title": "Table-driven unit test",
+      "tags": ["test", "table", "subtest", "testing", "trun"],
+      "body": "package counter\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n    cases := []struct {\n        a, b, want int\n    }{\n        {1, 1, 2},\n        {2, 3, 5},\n    }\n    for _, c := range cases {\n        if got := Add(c.a, c.b); got != c.want {\n            t.Errorf(\"Add(%d, %d) = %d; want %d\", c.a, c.b, got, c.want)\n        }\n    }\n}\n",
+      "source": "Go blog — Table-Driven Tests"
+    },
+    {
+      "id": "go-struct-method",
+      "title": "Struct with pointer-receiver methods",
+      "tags": ["struct", "method", "receiver", "pointer", "counter", "increment"],
+      "body": "package counter\n\ntype Counter struct {\n    count int\n}\n\nfunc New() *Counter { return &Counter{} }\n\nfunc (c *Counter) Increment() { c.count++ }\n\nfunc (c *Counter) Value() int { return c.count }\n",
+      "source": "Effective Go"
+    },
+    {
+      "id": "go-mod-basic",
+      "title": "Minimal go.mod for a module",
+      "tags": ["go.mod", "module", "package"],
+      "body": "module example.com/m\n\ngo 1.22\n",
+      "source": "Go modules reference"
+    }
+  ]
+}

@@ -251,9 +251,16 @@ impl Compactor {
     }
 }
 
-/// Cheap token estimator: `bytes / 4`. Slightly pessimistic for code and
-/// ASCII; good enough for budget bookkeeping. Replace with a tokenizer-
-/// aware count when prompt_eval_count reconciliation isn't enough.
+/// Token estimator calibrated by real LLM `prompt_eval_count` data.
+///
+/// Uses `bytes / ratio` where `ratio` defaults to 4.0 (English prose) but
+/// can be calibrated at runtime via [`calibrate_token_ratio`] once the
+/// first LLM response returns a real `prompt_eval_count`. Code-heavy
+/// conversations typically tokenize at ~3.2 bytes/token, so the calibrated
+/// ratio produces more accurate compaction thresholds.
+///
+/// The global ratio is protected by an atomic — no lock contention on the
+/// hot path.
 pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
     let mut bytes: usize = 0;
     for m in history {
@@ -266,7 +273,41 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
             bytes += tc.args.to_string().len();
         }
     }
-    bytes / 4
+    let ratio_bits = TOKEN_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    let ratio = f64::from_bits(ratio_bits);
+    (bytes as f64 / ratio) as usize
+}
+
+/// Atomic f64 (stored as u64 bits) for the calibrated bytes-per-token ratio.
+static TOKEN_RATIO_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_RATIO_BITS);
+
+// f64::to_bits is not const on our MSRV (1.80); 1.83+ would let us write
+// `4.0_f64.to_bits()`. The literal is verified by the test below.
+const DEFAULT_RATIO_BITS: u64 = 0x4010_0000_0000_0000;
+
+/// Calibrate the global token ratio using a real `prompt_eval_count` from
+/// the LLM and the byte size of the prompt that produced it. Call this
+/// once per iteration (the first few are most informative); later calls
+/// nudge the ratio with exponential smoothing (alpha=0.3).
+pub fn calibrate_token_ratio(prompt_bytes: usize, prompt_tokens: u32) {
+    if prompt_tokens == 0 || prompt_bytes == 0 {
+        return;
+    }
+    let observed_ratio = prompt_bytes as f64 / prompt_tokens as f64;
+    // Clamp to sane range: 1.5–8.0 bytes per token.
+    let clamped = observed_ratio.clamp(1.5, 8.0);
+
+    let prev_bits = TOKEN_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    let prev = f64::from_bits(prev_bits);
+    let alpha = 0.3;
+    let new = prev * (1.0 - alpha) + clamped * alpha;
+    TOKEN_RATIO_BITS.store(new.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    tracing::debug!(
+        observed = format!("{observed_ratio:.2}"),
+        calibrated = format!("{new:.2}"),
+        "calibrated token ratio"
+    );
 }
 
 /// In-place: replace the `content` of earlier duplicate `tool_result`
@@ -336,6 +377,13 @@ mod tests {
     use super::*;
     use forge_llm::ToolCall;
     use serde_json::json;
+
+    #[test]
+    fn default_ratio_bits_matches_4_0_to_bits() {
+        // Static check that our hand-written bit literal matches 4.0_f64.
+        // Bumping MSRV to 1.83+ would let us write `4.0_f64.to_bits()` directly.
+        assert_eq!(DEFAULT_RATIO_BITS, 4.0_f64.to_bits());
+    }
 
     fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
         ToolCall {

@@ -1,0 +1,25 @@
+{
+  "snippets": [
+    {
+      "id": "java-class-basic",
+      "title": "Class with private field and public methods",
+      "tags": ["class", "public", "private", "method", "counter", "increment"],
+      "body": "package dev.forge.example;\n\npublic class Counter {\n    private int count = 0;\n\n    public void increment() {\n        count++;\n    }\n\n    public int value() {\n        return count;\n    }\n}\n",
+      "source": "Oracle Java tutorial"
+    },
+    {
+      "id": "java-junit5-test",
+      "title": "JUnit 5 unit test with @Test",
+      "tags": ["test", "junit", "assert", "unit"],
+      "body": "package dev.forge.example;\n\nimport org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nclass CounterTest {\n    @Test\n    void incrementsTwice() {\n        var c = new Counter();\n        c.increment();\n        c.increment();\n        assertEquals(2, c.value());\n    }\n}\n",
+      "source": "JUnit 5 user guide"
+    },
+    {
+      "id": "java-maven-pom",
+      "title": "Minimal Maven pom.xml with JUnit 5",
+      "tags": ["maven", "pom", "xml", "build", "package"],
+      "body": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>dev.forge.example</groupId>\n  <artifactId>app</artifactId>\n  <version>0.1.0</version>\n  <properties>\n    <maven.compiler.release>17</maven.compiler.release>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>org.junit.jupiter</groupId>\n      <artifactId>junit-jupiter</artifactId>\n      <version>5.10.0</version>\n      <scope>test</scope>\n    </dependency>\n  </dependencies>\n</project>\n",
+      "source": "Maven docs"
+    }
+  ]
+}

@@ -151,6 +151,7 @@ pub fn stub_modes() -> Vec<Mode> {
             allowed_tools: vec![
                 "fs.read".into(),
                 "fs.write".into(),
+                "fs.patch".into(),
                 "fs.list".into(),
                 "fs.grep".into(),
                 "code.outline".into(),
@@ -223,17 +224,22 @@ structure. Keep it terse.
 When the plan is ready, end with the single token ARCH_OK on its own \
 line.";
 
-const IMPL_PROMPT: &str = "You are a local coding agent operating inside a project.
-Tools available: {tools}.
+const IMPL_PROMPT: &str = "You are a coding agent. You communicate ONLY through tool calls.
 
+Tools: {tools}
 Task: {task}
 
-Inspect the repository and make the change. Use fs.read / fs.list / \
-code.outline before editing. Use test.run to confirm changes compile \
-and pass tests; use lint.run to confirm style. When the task is \
-complete AND the tests pass AND lint is clean, reply with the single \
-token DONE on its own line. Do not reply DONE while you still need \
-to call a tool.";
+RULES:
+1. Do NOT output prose or explanations — only emit tool-call JSON objects.
+2. Workflow: fs.read existing files → write code → test.run → lint.run {\"fix\":true} → DONE.
+3. When to use fs.write vs fs.patch:
+   - fs.write: Use when creating NEW files or when rewriting most of a file. Always provide the COMPLETE file content.
+   - fs.patch: Use ONLY for small edits to LARGE existing files. The `old` text must match the file EXACTLY (copy-paste precision). If fs.patch fails, switch to fs.write.
+4. When test.run shows 0 failures AND lint.run shows ok:true, output DONE immediately.
+5. If test.run or lint.run fails, fix the issue then re-run them.
+6. If you cannot fix an error after one attempt, use web.search to look up the correct solution before retrying.
+7. Never re-write a file that already passes tests — move on.
+8. Output the DONE token alone when finished. Do not call any tool alongside DONE.";
 
 const VERIFY_PROMPT: &str = "You are the VERIFY step of a coding agent.
 
