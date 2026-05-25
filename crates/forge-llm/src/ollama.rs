@@ -37,23 +37,61 @@ impl OllamaClient {
     }
 }
 
+const MAX_RETRIES: u32 = 3;
+const INITIAL_BACKOFF_MS: u64 = 1000;
+
+fn is_retryable_status(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+async fn retry_delay(attempt: u32) {
+    let delay = Duration::from_millis(INITIAL_BACKOFF_MS * (1 << (attempt - 1)));
+    tracing::warn!(
+        attempt,
+        delay_ms = delay.as_millis() as u64,
+        "retrying LLM request"
+    );
+    tokio::time::sleep(delay).await;
+}
+
 #[async_trait]
 impl Client for OllamaClient {
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
         let body = build_chat_body(&req, false);
         debug!(model = %req.model, "ollama complete");
-        let resp = self.http.post(self.chat_url()).json(&body).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(LlmError::Status {
-                status: status.as_u16(),
-                body: text,
-            });
+
+        let mut last_err: Option<LlmError> = None;
+        for attempt in 0..MAX_RETRIES {
+            if attempt > 0 {
+                retry_delay(attempt).await;
+            }
+            let resp = match self.http.post(self.chat_url()).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(LlmError::Http(e));
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                if is_retryable_status(status.as_u16()) {
+                    last_err = Some(LlmError::Status {
+                        status: status.as_u16(),
+                        body: text,
+                    });
+                    continue;
+                }
+                return Err(LlmError::Status {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let parsed: OllamaChatResponse = serde_json::from_str(&text)
+                .map_err(|e| LlmError::Decode(format!("{e}; body was: {text}")))?;
+            return Ok(parsed.into_chat_response());
         }
-        let parsed: OllamaChatResponse = serde_json::from_str(&text)
-            .map_err(|e| LlmError::Decode(format!("{e}; body was: {text}")))?;
-        Ok(parsed.into_chat_response())
+        Err(last_err.unwrap())
     }
 
     async fn stream(
@@ -61,18 +99,39 @@ impl Client for OllamaClient {
         req: ChatRequest,
     ) -> Result<BoxStream<'static, Result<ChatChunk, LlmError>>, LlmError> {
         let body = build_chat_body(&req, true);
-        let resp = self.http.post(self.chat_url()).json(&body).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LlmError::Status {
-                status: status.as_u16(),
-                body,
-            });
+
+        let mut last_err: Option<LlmError> = None;
+        for attempt in 0..MAX_RETRIES {
+            if attempt > 0 {
+                retry_delay(attempt).await;
+            }
+            let resp = match self.http.post(self.chat_url()).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(LlmError::Http(e));
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if is_retryable_status(status.as_u16()) {
+                    last_err = Some(LlmError::Status {
+                        status: status.as_u16(),
+                        body,
+                    });
+                    continue;
+                }
+                return Err(LlmError::Status {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+            let byte_stream = resp.bytes_stream();
+            let chunk_stream = crate::ollama::stream::ndjson_chunks(byte_stream);
+            return Ok(chunk_stream.boxed());
         }
-        let byte_stream = resp.bytes_stream();
-        let chunk_stream = crate::ollama::stream::ndjson_chunks(byte_stream);
-        Ok(chunk_stream.boxed())
+        Err(last_err.unwrap())
     }
 }
 
@@ -98,6 +157,11 @@ pub(crate) fn build_chat_body(req: &ChatRequest, stream: bool) -> Value {
     );
     if !req.tools.is_empty() {
         body.insert("tools".into(), json!(serialize_tools(&req.tools)));
+        // Disable "thinking" mode for models that support it (e.g. Gemma 4).
+        // Thinking burns tokens on internal reasoning that forge's tool-call
+        // loop doesn't benefit from, and the thinking field is dropped by
+        // most downstream parsers anyway.
+        body.insert("think".into(), json!(false));
     }
     if !options.is_empty() {
         body.insert("options".into(), Value::Object(options));

@@ -3,13 +3,17 @@
 pub mod embed;
 pub mod mock;
 mod ollama;
+mod openai_compat;
 pub mod shim;
 mod types;
 
 pub use embed::{Embedder, MockEmbedder, OllamaEmbedder};
 pub use mock::ScriptedClient;
 pub use ollama::OllamaClient;
-pub use shim::extract_inline_tool_calls;
+pub use openai_compat::OpenAiCompatClient;
+pub use shim::{
+    extract_inline_tool_calls, strip_leaked_tokens, LEAKED_TOKENS, MAX_LEAKED_TOKEN_LEN,
+};
 pub use types::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, LlmError, Role, ToolCall, ToolSchema, Usage,
 };
