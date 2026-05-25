@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 forge-core = { workspace = true }
 forge-llm = { workspace = true }
+forge-mcp = { workspace = true }
 forge-pe = { workspace = true }
 forge-store = { workspace = true }
 forge-tools = { workspace = true }
@@ -29,3 +30,5 @@ tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 chrono = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

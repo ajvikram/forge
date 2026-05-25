@@ -1,5 +1,7 @@
 //! `forge` — Forge agent harness CLI (M0).
 
+mod tui;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,7 +18,8 @@ use forge_core::{
     ToolRouter,
 };
 use forge_llm::{
-    ChatResponse, Client, Embedder, OllamaClient, OllamaEmbedder, ScriptedClient, ToolCall, Usage,
+    ChatResponse, Client, Embedder, OllamaClient, OllamaEmbedder, OpenAiCompatClient,
+    ScriptedClient, ToolCall, Usage,
 };
 use forge_pe::{
     policies::{NetworkBoundaryPolicy, ShellAllowlistPolicy, SyntaxOnDiskPolicy, TestFirstPolicy},
@@ -24,8 +27,10 @@ use forge_pe::{
 };
 use forge_store::{MemoTool, SqliteCache, SqliteEpisodeStore, SqliteStore, ToolCache};
 use forge_tools::{
+    browser::{BrowserContent, BrowserNavigate},
     code::CodeOutline,
-    fs::{FsGrep, FsList, FsRead, FsWrite},
+    fs::{FsGrep, FsList, FsPatch, FsRead, FsWrite},
+    github::GitHubCodeSearch,
     is_forbidden_in_m0,
     lint::LintRun,
     shell::{SandboxConfig, ShellExec},
@@ -33,7 +38,7 @@ use forge_tools::{
     web::{WebFetch, WebSearch},
     DEFAULT_ENABLED_TOOLS, NETWORK_TOOL_IDS as TOOLS_NETWORK_IDS,
 };
-use forge_types::{Config, ConfigOverrides, ModelProfile};
+use forge_types::{Config, ConfigOverrides, LlmBackend, ModelProfile};
 
 #[derive(Parser, Debug)]
 #[command(name = "forge", version, about = "Local-first coding agent harness", long_about = None)]
@@ -90,6 +95,14 @@ enum Command {
         /// `--sandbox python:3.12-slim`.
         #[arg(long, value_name = "IMAGE")]
         sandbox: Option<String>,
+        /// Run through all four modes (Spec -> Architect -> Impl -> Verify)
+        /// instead of jumping directly to Impl.
+        #[arg(long)]
+        full_pipeline: bool,
+        /// Show a terminal user interface with panels for assistant output,
+        /// tool calls, and status.
+        #[arg(long)]
+        tui: bool,
         /// Suppress progress output; print only the run directory on exit.
         #[arg(long)]
         quiet: bool,
@@ -123,6 +136,12 @@ enum Command {
         /// Allow arbitrary shell commands (default: M0 allowlist only).
         #[arg(long)]
         allow_shell: bool,
+        /// Allow tools that touch the network (web.search etc.).
+        #[arg(long)]
+        allow_network: bool,
+        /// Skip episodic-memory retrieval + recording for this run.
+        #[arg(long)]
+        no_memory: bool,
     },
     /// Replay a past run with the original LLM responses (read from its
     /// transcript) and a scripted client. No Ollama needed. Verifies the
@@ -149,6 +168,12 @@ enum Command {
         quiet: bool,
         #[arg(long)]
         allow_shell: bool,
+        /// Allow tools that touch the network (web.search etc.).
+        #[arg(long)]
+        allow_network: bool,
+        /// Skip episodic-memory retrieval + recording for this run.
+        #[arg(long)]
+        no_memory: bool,
     },
     /// Inspect, search, and prune the episodic memory store.
     #[command(subcommand)]
@@ -240,7 +265,24 @@ fn resolve_model(cfg: &Config) -> String {
         .unwrap_or_else(|| core_init::default_model_for(cfg.model.profile).to_string())
 }
 
-/// Build the tool router. Every registered tool must appear in
+/// Build the LLM client based on the configured backend.
+fn build_llm_client(cfg: &Config) -> Result<Arc<dyn Client>> {
+    match cfg.model.backend {
+        LlmBackend::Ollama => {
+            let client = OllamaClient::new(cfg.model.backend_url.clone())
+                .context("building Ollama client")?;
+            Ok(Arc::new(client))
+        }
+        LlmBackend::Openai => {
+            let client =
+                OpenAiCompatClient::new(cfg.model.backend_url.clone(), cfg.model.api_key.clone())
+                    .context("building OpenAI-compatible client")?;
+            Ok(Arc::new(client))
+        }
+    }
+}
+
+/// Build the tool router. Every builtin registered tool must appear in
 /// `DEFAULT_ENABLED_TOOLS`; `is_forbidden_in_m0` is asserted as a sanity
 /// check so a future refactor can't silently register a web tool.
 ///
@@ -248,17 +290,28 @@ fn resolve_model(cfg: &Config) -> String {
 /// override `Tool::cache_key` to return `Some` use the cache; others
 /// (`fs.write`, `shell.exec`, `fs.grep`) short-circuit through to the
 /// underlying tool with no overhead.
+///
+/// `mcp_tools` are external tools discovered from MCP servers. They're
+/// registered with their `mcp.<server>.<name>` ids, bypassing the
+/// builtin allow-list checks.
 fn build_router(
     allow_shell: bool,
     allow_network: bool,
     sandbox: Option<&str>,
     cache: Option<Arc<dyn ToolCache>>,
+    mcp_tools: Vec<Arc<dyn forge_tools::Tool>>,
+    embedder: Option<Arc<dyn Embedder>>,
 ) -> ToolRouter {
+    // PE-layer enforcement is the source of truth, but we ALSO skip
+    // registering tools the user hasn't opted into so the LLM doesn't
+    // even see them in the catalog (matches the M0/M2 pattern for
+    // network tools).
     let mut r = ToolRouter::new();
     let mut tools: Vec<(&str, Arc<dyn forge_tools::Tool>)> = vec![
         ("fs.read", Arc::new(FsRead)),
         ("fs.write", Arc::new(FsWrite)),
         ("fs.list", Arc::new(FsList)),
+        ("fs.patch", Arc::new(FsPatch)),
         ("fs.grep", Arc::new(FsGrep)),
         ("code.outline", Arc::new(CodeOutline)),
         ("test.run", Arc::new(TestRun)),
@@ -281,15 +334,31 @@ fn build_router(
     if allow_network {
         tools.push(("web.search", Arc::new(WebSearch::default())));
         tools.push(("web.fetch", Arc::new(WebFetch::default())));
+        tools.push(("browser.navigate", Arc::new(BrowserNavigate::default())));
+        tools.push(("browser.content", Arc::new(BrowserContent)));
+        // GitHub code search needs GITHUB_TOKEN / FORGE_GITHUB_TOKEN at
+        // invoke-time. We register the tool regardless so the model can
+        // discover it; the token check happens inside the provider, where
+        // a missing token surfaces as a structured ToolError the agent
+        // can read and recover from.
+        match GitHubCodeSearch::default_env() {
+            Ok(tool) => tools.push(("code.search.github", Arc::new(tool))),
+            Err(e) => {
+                tracing::warn!(err = %e, "skipping code.search.github registration");
+            }
+        }
+    }
+    if let Some(emb) = embedder {
+        tools.push((
+            "code.search",
+            Arc::new(forge_tools::search::CodeSearch::new(emb)),
+        ));
     }
     for (id, tool) in tools {
         debug_assert!(
             !is_forbidden_in_m0(id),
             "tried to register forbidden tool: {id}"
         );
-        // Opt-in network tools (web.*) only get registered when
-        // allow_network is on; not in the default catalog. Everything
-        // else must be on DEFAULT_ENABLED_TOOLS.
         debug_assert!(
             NETWORK_TOOL_IDS.contains(&id) || DEFAULT_ENABLED_TOOLS.contains(&id),
             "{id} not on DEFAULT_ENABLED_TOOLS"
@@ -300,6 +369,18 @@ fn build_router(
         };
         r.register(registered);
     }
+
+    // Register MCP tools. These have ids like `mcp.<server>.<name>` and
+    // bypass the builtin allow-list; the mode's allowed_tools list will
+    // gate them at runtime.
+    for mcp_tool in mcp_tools {
+        let registered: Arc<dyn forge_tools::Tool> = match cache {
+            Some(ref c) => Arc::new(MemoTool::new(mcp_tool, c.clone())),
+            None => mcp_tool,
+        };
+        r.register(registered);
+    }
+
     r
 }
 
@@ -362,6 +443,8 @@ async fn cmd_do(
     allow_network: bool,
     no_memory: bool,
     sandbox: Option<&str>,
+    full_pipeline: bool,
+    use_tui: bool,
     quiet: bool,
     repo: Option<PathBuf>,
 ) -> Result<()> {
@@ -372,18 +455,56 @@ async fn cmd_do(
     };
     let runs_root = repo_root.join(".forge").join("runs");
     let model = resolve_model(&cfg);
-    let client: Arc<dyn Client> = Arc::new(
-        OllamaClient::new(cfg.model.backend_url.clone()).context("building Ollama client")?,
-    );
+    let client: Arc<dyn Client> = build_llm_client(&cfg)?;
     let cache = open_repo_cache(&repo_root)?;
+
+    // Start configured MCP servers and collect their tools.
+    let mcp_specs: Vec<forge_mcp::McpServerSpec> = cfg
+        .mcp
+        .servers
+        .iter()
+        .map(|s| forge_mcp::McpServerSpec {
+            name: s.name.clone(),
+            command: s.command.clone(),
+            args: s.args.clone(),
+            env: s.env.clone(),
+        })
+        .collect();
+    let (mcp_tools, _mcp_clients) = forge_mcp::start_mcp_servers(&mcp_specs).await;
+
+    // Build embedder once; share between memory and code.search.
+    let embedder: Option<Arc<dyn Embedder>> = if no_memory {
+        None
+    } else {
+        let model =
+            std::env::var("FORGE_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_EMBED_MODEL.to_string());
+        match OllamaEmbedder::new(&cfg.model.backend_url, model) {
+            Ok(e) => Some(Arc::new(e) as Arc<dyn Embedder>),
+            Err(e) => {
+                tracing::warn!(err = %e, "embedder disabled");
+                None
+            }
+        }
+    };
+
     let router = Arc::new(build_router(
         allow_shell,
         allow_network,
         sandbox,
         Some(cache),
+        mcp_tools,
+        embedder.clone(),
     ));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
+    } else if use_tui {
+        match tui::TuiRenderer::new() {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                tracing::warn!(err = %e, "TUI init failed; falling back to stdout");
+                Arc::new(StdoutRenderer::new())
+            }
+        }
     } else {
         Arc::new(StdoutRenderer::new())
     };
@@ -422,6 +543,8 @@ async fn cmd_do(
         allow_network,
         memory,
         summarizer,
+        full_pipeline,
+        lang_pack: Some(forge_core::LanguagePack::builtin()),
     })
     .await
     .context("agent run")?;
@@ -449,6 +572,7 @@ async fn cmd_do(
 /// Shared back-end for `forge resume` and `forge fork`. Both load a
 /// checkpoint, restore the agent-written files into the repo, and start a
 /// fresh continuation run with `resume_from = Some(checkpoint)`.
+#[allow(clippy::too_many_arguments)]
 async fn cmd_resume_or_fork(
     cli: &Cli,
     run_id: &str,
@@ -456,6 +580,8 @@ async fn cmd_resume_or_fork(
     repo: Option<PathBuf>,
     quiet: bool,
     allow_shell: bool,
+    allow_network: bool,
+    no_memory: bool,
     label: &str,
 ) -> Result<()> {
     let cfg = load_config(cli)?;
@@ -481,18 +607,62 @@ async fn cmd_resume_or_fork(
 
     let task = ck.task.clone();
     let model = ck.model.clone();
-    let client: Arc<dyn Client> = Arc::new(
-        OllamaClient::new(cfg.model.backend_url.clone()).context("building Ollama client")?,
-    );
+    let client: Arc<dyn Client> = build_llm_client(&cfg)?;
     let cache = open_repo_cache(&repo_root)?;
-    // Resume/Fork don't expose --allow-network yet; hardcode off until
-    // we have a use case for resuming with new privileges.
-    let router = Arc::new(build_router(allow_shell, false, None, Some(cache)));
+
+    // Start configured MCP servers for the resumed run.
+    let mcp_specs: Vec<forge_mcp::McpServerSpec> = cfg
+        .mcp
+        .servers
+        .iter()
+        .map(|s| forge_mcp::McpServerSpec {
+            name: s.name.clone(),
+            command: s.command.clone(),
+            args: s.args.clone(),
+            env: s.env.clone(),
+        })
+        .collect();
+    let (mcp_tools, _mcp_clients) = forge_mcp::start_mcp_servers(&mcp_specs).await;
+
+    // Build embedder for code.search in resumed runs.
+    let resume_embedder: Option<Arc<dyn Embedder>> = if no_memory {
+        None
+    } else {
+        let model =
+            std::env::var("FORGE_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_EMBED_MODEL.to_string());
+        OllamaEmbedder::new(&cfg.model.backend_url, model)
+            .ok()
+            .map(|e| Arc::new(e) as Arc<dyn Embedder>)
+    };
+
+    let router = Arc::new(build_router(
+        allow_shell,
+        allow_network,
+        None,
+        Some(cache),
+        mcp_tools,
+        resume_embedder,
+    ));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
         Arc::new(StdoutRenderer::new())
     };
+
+    let memory = if no_memory {
+        None
+    } else {
+        match build_memory(&repo_root, &cfg.model.backend_url) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!(err = %e, "memory disabled on resume (could not build embedder)");
+                None
+            }
+        }
+    };
+
+    let summarizer: Option<Arc<dyn Summarizer>> =
+        Some(Arc::new(LlmSummarizer::new(client.clone(), model.clone())));
 
     let outcome = run_task(RunInputs {
         task,
@@ -508,9 +678,11 @@ async fn cmd_resume_or_fork(
         compactor: Some(Compactor::default_pipeline()),
         policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS)),
         allow_shell,
-        allow_network: false,
-        memory: None,
-        summarizer: None,
+        allow_network,
+        memory,
+        summarizer,
+        full_pipeline: false,
+        lang_pack: Some(forge_core::LanguagePack::builtin()),
     })
     .await
     .context("agent run (continuation)")?;
@@ -566,7 +738,7 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
     );
 
     let cache = open_repo_cache(&repo_root)?;
-    let router = Arc::new(build_router(false, false, None, Some(cache)));
+    let router = Arc::new(build_router(false, false, None, Some(cache), vec![], None));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
     } else {
@@ -590,6 +762,11 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         allow_network: false,
         memory: None,
         summarizer: None,
+        full_pipeline: false,
+        // Replay uses a scripted client; the system prompt content
+        // doesn't affect determinism. Skip the pack to avoid drift
+        // from the original run.
+        lang_pack: None,
     })
     .await
     .context("replay run")?;
@@ -688,6 +865,14 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     let repo = dir.path().to_path_buf();
     std::fs::create_dir_all(repo.join("src")).context("creating src/")?;
     std::fs::write(repo.join("src/lib.rs"), b"// placeholder\n").context("writing seed lib.rs")?;
+    // Seed a minimal Cargo.toml so the scripted `test.run` step has a real
+    // runner to invoke. `cargo test` on a no-test crate exits 0, which
+    // satisfies PE2 (test-first invariant).
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        b"[package]\nname = \"forge_selftest\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .context("writing seed Cargo.toml")?;
     let runs = repo.join(".forge").join("runs");
 
     let body = "pub fn greet() -> &'static str { \"hello, world\" }\n";
@@ -742,7 +927,17 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
             }],
             usage: Usage::default(),
         },
-        // 6) DONE
+        // 6) Run tests — satisfies PE2 (clean build + 0 failures).
+        ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_test".into(),
+                name: "test.run".into(),
+                args: serde_json::json!({}),
+            }],
+            usage: Usage::default(),
+        },
+        // 7) DONE
         ChatResponse {
             content: "Added greet(). DONE".into(),
             tool_calls: vec![],
@@ -752,7 +947,14 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     // In-memory store + cache so we can inspect hit/miss stats locally.
     let store = Arc::new(SqliteStore::in_memory().context("opening in-memory store")?);
     let cache: Arc<dyn ToolCache> = Arc::new(SqliteCache::new(store));
-    let router = Arc::new(build_router(false, false, None, Some(cache.clone())));
+    let router = Arc::new(build_router(
+        false,
+        false,
+        None,
+        Some(cache.clone()),
+        vec![],
+        None,
+    ));
 
     let outcome = run_task(RunInputs {
         task: "add greet that returns hello, world to src/lib.rs".into(),
@@ -771,6 +973,10 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
         allow_network: false,
         memory: None,
         summarizer: None,
+        full_pipeline: false,
+        // Selftest is a deterministic harness check; no need to
+        // inject extra system context.
+        lang_pack: None,
     })
     .await
     .context("agent run")?;
@@ -786,8 +992,11 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
     if outcome.reason != ExitReason::Done {
         failures.push(format!("expected Done, got {}", outcome.reason.as_str()));
     }
-    if outcome.tool_calls != 5 {
-        failures.push(format!("expected 5 tool calls, got {}", outcome.tool_calls));
+    // 5 fs.* calls + 1 test.run. The green-light auto-exit fires on the
+    // passing test.run, so the trailing DONE scripted response is never
+    // consumed — its absence from the tool count is the point.
+    if outcome.tool_calls != 6 {
+        failures.push(format!("expected 6 tool calls, got {}", outcome.tool_calls));
     }
 
     // Cache stats: 2 cacheable tools x 1st-call miss + 2nd-call hit.
@@ -884,6 +1093,8 @@ async fn run(cli: Cli) -> Result<()> {
             allow_network,
             no_memory,
             sandbox,
+            full_pipeline,
+            tui,
             quiet,
             repo,
         } => {
@@ -894,6 +1105,8 @@ async fn run(cli: Cli) -> Result<()> {
                 *allow_network,
                 *no_memory,
                 sandbox.as_deref(),
+                *full_pipeline,
+                *tui,
                 *quiet,
                 repo.clone(),
             )
@@ -915,6 +1128,8 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             quiet,
             allow_shell,
+            allow_network,
+            no_memory,
         } => {
             cmd_resume_or_fork(
                 &cli,
@@ -923,6 +1138,8 @@ async fn run(cli: Cli) -> Result<()> {
                 repo.clone(),
                 *quiet,
                 *allow_shell,
+                *allow_network,
+                *no_memory,
                 "resume",
             )
             .await?;
@@ -933,6 +1150,8 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             quiet,
             allow_shell,
+            allow_network,
+            no_memory,
         } => {
             cmd_resume_or_fork(
                 &cli,
@@ -941,6 +1160,8 @@ async fn run(cli: Cli) -> Result<()> {
                 repo.clone(),
                 *quiet,
                 *allow_shell,
+                *allow_network,
+                *no_memory,
                 "fork",
             )
             .await?;
