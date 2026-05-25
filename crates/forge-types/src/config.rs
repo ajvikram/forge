@@ -1,6 +1,7 @@
 //! Forge configuration: layered load of built-in defaults, an optional user
 //! TOML file (`~/.forge/config.toml`), and CLI overrides.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -15,6 +16,8 @@ pub struct Config {
     pub model: ModelConfig,
     #[serde(default)]
     pub budgets: BudgetConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 /// Model-related settings.
@@ -31,6 +34,26 @@ pub struct ModelConfig {
 
     #[serde(default = "default_backend_url")]
     pub backend_url: String,
+
+    /// LLM backend type. Defaults to "ollama". Set to "openai" for any
+    /// OpenAI-compatible API (llama.cpp, vLLM, LM Studio, OpenRouter, etc.).
+    #[serde(default)]
+    pub backend: LlmBackend,
+
+    /// API key for OpenAI-compatible backends. Ignored for Ollama.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+/// Which LLM backend to use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LlmBackend {
+    #[default]
+    Ollama,
+    /// OpenAI-compatible `/v1/chat/completions` API (llama.cpp server,
+    /// vLLM, LM Studio, OpenRouter, Together, Groq, etc.).
+    Openai,
 }
 
 /// Hardware-tier profile per SPEC §7.5. The profile drives the default model
@@ -55,6 +78,11 @@ pub struct BudgetConfig {
     pub max_wallclock_minutes: u32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens_per_task: u32,
+    /// T57: how many consecutive iterations the same policy verdict may
+    /// block before the loop escalates to `ExitReason::PolicyViolation`.
+    /// Default 3 — gives the model two free retries after the initial block.
+    #[serde(default = "default_max_consecutive_verdict_blocks")]
+    pub max_consecutive_verdict_blocks: u32,
 }
 
 /// CLI-level overrides. Each `Some` field beats the user TOML and built-in
@@ -64,6 +92,8 @@ pub struct ConfigOverrides {
     pub model_profile: Option<ModelProfile>,
     pub model_override: Option<String>,
     pub model_backend_url: Option<String>,
+    pub model_backend: Option<LlmBackend>,
+    pub model_api_key: Option<String>,
     pub max_tool_calls_per_task: Option<u32>,
     pub max_wallclock_minutes: Option<u32>,
     pub max_tokens_per_task: Option<u32>,
@@ -83,12 +113,33 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// MCP (Model Context Protocol) configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<McpServerConfig>,
+}
+
+/// A single MCP server definition. Forge spawns the command as a child
+/// process and communicates over JSON-RPC 2.0 on stdin/stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             profile: ModelProfile::default(),
             override_name: None,
             backend_url: default_backend_url(),
+            backend: LlmBackend::default(),
+            api_key: None,
         }
     }
 }
@@ -99,6 +150,7 @@ impl Default for BudgetConfig {
             max_tool_calls_per_task: default_max_tool_calls(),
             max_wallclock_minutes: default_max_wallclock(),
             max_tokens_per_task: default_max_tokens(),
+            max_consecutive_verdict_blocks: default_max_consecutive_verdict_blocks(),
         }
     }
 }
@@ -117,6 +169,10 @@ fn default_max_wallclock() -> u32 {
 
 fn default_max_tokens() -> u32 {
     200_000
+}
+
+fn default_max_consecutive_verdict_blocks() -> u32 {
+    3
 }
 
 impl Config {
@@ -172,6 +228,12 @@ impl Config {
         }
         if let Some(ref url) = o.model_backend_url {
             self.model.backend_url = url.clone();
+        }
+        if let Some(b) = o.model_backend {
+            self.model.backend = b;
+        }
+        if let Some(ref key) = o.model_api_key {
+            self.model.api_key = Some(key.clone());
         }
         if let Some(v) = o.max_tool_calls_per_task {
             self.budgets.max_tool_calls_per_task = v;

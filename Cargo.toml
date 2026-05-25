@@ -7,6 +7,7 @@ members = [
     "crates/forge-store",
     "crates/forge-ast",
     "crates/forge-pe",
+    "crates/forge-mcp",
     "crates/forge-core",
     "crates/forge-cli",
 ]
@@ -31,6 +32,7 @@ forge-store = { path = "crates/forge-store" }
 forge-ast = { path = "crates/forge-ast" }
 forge-pe = { path = "crates/forge-pe" }
 forge-core = { path = "crates/forge-core" }
+forge-mcp = { path = "crates/forge-mcp" }
 
 anyhow = "1"
 thiserror = "1"
@@ -56,9 +58,16 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 blake3 = "1"
 tar = "0.4"
 zstd = "0.13"
+ignore = "0.4"
+ratatui = "0.30"
+crossterm = "0.29"
 tree-sitter = "0.22"
 tree-sitter-rust = "0.21"
 tree-sitter-python = "0.21"
+tree-sitter-javascript = "0.21"
+tree-sitter-typescript = "0.21"
+tree-sitter-go = "0.21"
+tree-sitter-java = "0.21"
 
 [profile.release]
 lto = "thin"

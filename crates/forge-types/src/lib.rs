@@ -2,4 +2,7 @@
 
 pub mod config;
 
-pub use config::{BudgetConfig, Config, ConfigError, ConfigOverrides, ModelConfig, ModelProfile};
+pub use config::{
+    BudgetConfig, Config, ConfigError, ConfigOverrides, LlmBackend, McpConfig, McpServerConfig,
+    ModelConfig, ModelProfile,
+};
