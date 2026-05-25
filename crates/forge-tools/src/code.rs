@@ -58,6 +58,11 @@ impl Tool for CodeOutline {
             "language": match lang {
                 forge_ast::Language::Rust => "rust",
                 forge_ast::Language::Python => "python",
+                forge_ast::Language::JavaScript => "javascript",
+                forge_ast::Language::TypeScript => "typescript",
+                forge_ast::Language::Tsx => "tsx",
+                forge_ast::Language::Go => "go",
+                forge_ast::Language::Java => "java",
             },
             "symbols": symbols,
         }))

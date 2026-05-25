@@ -25,7 +25,23 @@ struct ReadArgs {
 struct WriteArgs {
     path: String,
     content: String,
+    /// Acknowledge an intentional content reduction. Required when the
+    /// new content would shrink an existing file's bytes by more than
+    /// the configured threshold — guards against the small-model failure
+    /// where a single-line addition is emitted as a full-file overwrite
+    /// that silently drops every unrelated symbol.
+    #[serde(default)]
+    replace: bool,
 }
+
+/// Existing file is "substantial" enough to apply the shrinkage guard.
+/// Below this, full overwrites are normal (boilerplate, lockfile fixtures,
+/// empty placeholder files, etc.).
+const SHRINK_GUARD_MIN_EXISTING_BYTES: u64 = 200;
+/// If the new content is below `existing.len() * SHRINK_GUARD_RATIO`, we
+/// require an explicit `replace: true` from the caller. 0.5 = "must keep
+/// at least half the bytes, or own the deletion".
+const SHRINK_GUARD_RATIO: f64 = 0.5;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ListArgs {
@@ -97,7 +113,12 @@ impl Tool for FsWrite {
         Permissions::fs_write()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: WriteArgs = decode_args(self.id(), args)?;
+        let mut args: WriteArgs = decode_args(self.id(), args)?;
+
+        // Some models (notably Gemma 4) wrap the content string in Rust raw
+        // string syntax `r#"..."#`. Strip that wrapper — the JSON string
+        // value is already the literal content, not Rust source code.
+        args.content = strip_raw_string_wrapper(args.content);
 
         // Syntax fuse: catch broken Rust / Python before it lands on disk.
         // Saves a wasted `cargo build` cycle when the agent invents a typo.
@@ -111,6 +132,36 @@ impl Tool for FsWrite {
         }
 
         let path = resolve_for_write(&ctx.repo_root, &args.path)?;
+
+        // Content-loss guard. If the file exists, has substantial content,
+        // and the new content would shrink it past the threshold, refuse
+        // unless the caller explicitly set `replace: true`. The error
+        // points the model at fs.patch — the right tool for additions.
+        if !args.replace {
+            if let Ok(meta) = tokio::fs::metadata(&path).await {
+                if meta.is_file() {
+                    let existing_bytes = meta.len();
+                    let new_bytes = args.content.len() as u64;
+                    if existing_bytes >= SHRINK_GUARD_MIN_EXISTING_BYTES
+                        && (new_bytes as f64) < (existing_bytes as f64) * SHRINK_GUARD_RATIO
+                    {
+                        return Err(ToolError::InvalidArgs {
+                            tool: self.id().to_string(),
+                            detail: format!(
+                                "refusing to shrink existing file '{}' from {} to {} bytes \
+                                 (>{}% reduction). Use fs.patch for additions/edits, or pass \
+                                 replace=true to acknowledge an intentional rewrite.",
+                                args.path,
+                                existing_bytes,
+                                new_bytes,
+                                ((1.0 - SHRINK_GUARD_RATIO) * 100.0) as u32,
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -128,6 +179,110 @@ impl Tool for FsWrite {
         Ok(json!({
             "path": rel_or_abs(&ctx.repo_root, &path),
             "bytes_written": args.content.len(),
+        }))
+    }
+}
+
+pub struct FsPatch;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PatchArgs {
+    /// Path to the file to patch (relative to repo root).
+    path: String,
+    /// Array of search-and-replace operations. Each must have `old` and `new`.
+    patches: Vec<PatchOp>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PatchOp {
+    /// Exact text to find in the file.
+    old: String,
+    /// Replacement text.
+    new: String,
+}
+
+#[async_trait]
+impl Tool for FsPatch {
+    fn id(&self) -> &str {
+        "fs.patch"
+    }
+    fn description(&self) -> &str {
+        "Apply search-and-replace patches to an existing file. Each patch \
+         specifies an `old` string (must match exactly once) and its `new` \
+         replacement. Much cheaper than fs.write for small edits to large files."
+    }
+    fn schema(&self) -> Value {
+        schema_for::<PatchArgs>()
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::fs_write()
+    }
+
+    async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
+        let args: PatchArgs = decode_args(self.id(), args)?;
+        if args.patches.is_empty() {
+            return Err(ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: "patches array must not be empty".into(),
+            });
+        }
+
+        let path = resolve_path(&ctx.repo_root, &args.path)?;
+        let mut content =
+            tokio::fs::read_to_string(&path)
+                .await
+                .map_err(|source| ToolError::Io {
+                    tool: self.id().to_string(),
+                    source,
+                })?;
+
+        let mut applied = 0;
+        for (i, patch) in args.patches.iter().enumerate() {
+            let count = content.matches(&patch.old).count();
+            if count == 0 {
+                return Err(ToolError::InvalidArgs {
+                    tool: self.id().to_string(),
+                    detail: format!(
+                        "patch[{i}]: `old` text not found in {}. \
+                         The `old` string must match the file content EXACTLY \
+                         (including whitespace and newlines). If you are adding \
+                         entirely new code, use fs.write instead of fs.patch.",
+                        rel_or_abs(&ctx.repo_root, &path)
+                    ),
+                });
+            }
+            if count > 1 {
+                return Err(ToolError::InvalidArgs {
+                    tool: self.id().to_string(),
+                    detail: format!(
+                        "patch[{i}]: `old` text matches {count} times (must be unique)",
+                    ),
+                });
+            }
+            content = content.replacen(&patch.old, &patch.new, 1);
+            applied += 1;
+        }
+
+        // Syntax fuse: validate after all patches are applied.
+        if let Some(lang) = forge_ast::Language::from_path(&path) {
+            if let Err(e) = forge_ast::validate_syntax(lang, &content) {
+                return Err(ToolError::InvalidArgs {
+                    tool: self.id().to_string(),
+                    detail: format!("refusing to write syntactically invalid patch result: {e}"),
+                });
+            }
+        }
+
+        tokio::fs::write(&path, content.as_bytes())
+            .await
+            .map_err(|source| ToolError::Io {
+                tool: self.id().to_string(),
+                source,
+            })?;
+
+        Ok(json!({
+            "path": rel_or_abs(&ctx.repo_root, &path),
+            "patches_applied": applied,
         }))
     }
 }
@@ -286,6 +441,30 @@ pub(crate) fn resolve_path(root: &Path, p: &str) -> Result<PathBuf, ToolError> {
         return Err(ToolError::PathEscape { path: p.into() });
     }
     Ok(canon)
+}
+
+/// Strip Rust raw-string wrappers (`r#"..."#`, `r##"..."##`, etc.) that
+/// some models (Gemma 4) inject around string arguments. The JSON string
+/// value is already the literal content; the wrapper is an LLM hallucination.
+fn strip_raw_string_wrapper(s: String) -> String {
+    let trimmed = s.trim();
+    // Match r, then 1+ hashes, then opening quote.
+    let prefix = trimmed.strip_prefix('r');
+    let Some(after_r) = prefix else {
+        return s;
+    };
+    let hash_count = after_r.chars().take_while(|&c| c == '#').count();
+    if hash_count == 0 {
+        return s;
+    }
+    let opening = &format!("r{}\"", "#".repeat(hash_count));
+    let closing = &format!("\"{}", "#".repeat(hash_count));
+    if let Some(inner) = trimmed.strip_prefix(opening) {
+        if let Some(body) = inner.strip_suffix(closing) {
+            return body.to_string();
+        }
+    }
+    s
 }
 
 /// Like [`resolve_path`] but allows the target itself (and any intermediate
@@ -467,6 +646,122 @@ mod tests {
         assert!(ctx.repo_root.join("notes.txt").exists());
     }
 
+    // ─── content-loss guard ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_blocks_drastic_reduction() {
+        let (_d, ctx) = fixture();
+        // Seed a substantial file: 400 bytes of Rust.
+        let original: String = "pub fn greet() -> &'static str { \"hello, world\" }\n".repeat(8);
+        assert!(original.len() >= SHRINK_GUARD_MIN_EXISTING_BYTES as usize);
+        std::fs::write(ctx.repo_root.join("lib.rs"), &original).unwrap();
+
+        // Try to clobber with a one-liner — should be rejected.
+        let err = FsWrite
+            .invoke(
+                json!({"path": "lib.rs", "content": "pub mod counter;\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::InvalidArgs { detail, .. } => {
+                assert!(
+                    detail.contains("shrink"),
+                    "expected shrink-guard msg: {detail}"
+                );
+                assert!(
+                    detail.contains("fs.patch"),
+                    "error should point at fs.patch: {detail}"
+                );
+                assert!(
+                    detail.contains("replace=true"),
+                    "error should expose the override: {detail}"
+                );
+            }
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+        // Original file must be unchanged.
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("lib.rs")).unwrap();
+        assert_eq!(on_disk, original);
+    }
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_allows_replace_override() {
+        let (_d, ctx) = fixture();
+        let original: String = "pub fn greet() -> &'static str { \"hello, world\" }\n".repeat(8);
+        std::fs::write(ctx.repo_root.join("lib.rs"), &original).unwrap();
+
+        FsWrite
+            .invoke(
+                json!({
+                    "path": "lib.rs",
+                    "content": "pub mod counter;\n",
+                    "replace": true,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("lib.rs")).unwrap();
+        assert_eq!(on_disk, "pub mod counter;\n");
+    }
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_ignores_small_files() {
+        let (_d, ctx) = fixture();
+        // hello.txt from fixture is 3 bytes — below SHRINK_GUARD_MIN_EXISTING_BYTES.
+        // Even a 0-byte overwrite should proceed without `replace`.
+        FsWrite
+            .invoke(json!({"path": "hello.txt", "content": ""}), &ctx)
+            .await
+            .unwrap();
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("hello.txt")).unwrap();
+        assert_eq!(on_disk, "");
+    }
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_allows_modest_reduction() {
+        let (_d, ctx) = fixture();
+        // 400 bytes original → 250 bytes new = 62.5% retained, above threshold.
+        let original: String = "pub fn greet() -> &'static str { \"hello, world\" }\n".repeat(8);
+        std::fs::write(ctx.repo_root.join("lib.rs"), &original).unwrap();
+
+        let new = "pub fn greet() -> &'static str { \"hello, world\" }\n".repeat(5);
+        FsWrite
+            .invoke(json!({"path": "lib.rs", "content": new.clone()}), &ctx)
+            .await
+            .unwrap();
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("lib.rs")).unwrap();
+        assert_eq!(on_disk, new);
+    }
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_allows_growth() {
+        let (_d, ctx) = fixture();
+        let original: String = "pub fn greet() -> &'static str { \"hi\" }\n".repeat(5);
+        std::fs::write(ctx.repo_root.join("lib.rs"), &original).unwrap();
+
+        let new = original.clone() + "// extra appended content\n";
+        FsWrite
+            .invoke(json!({"path": "lib.rs", "content": new.clone()}), &ctx)
+            .await
+            .unwrap();
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("lib.rs")).unwrap();
+        assert_eq!(on_disk, new);
+    }
+
+    #[tokio::test]
+    async fn fs_write_shrink_guard_no_effect_on_new_file() {
+        let (_d, ctx) = fixture();
+        // File doesn't exist yet — guard must not fire.
+        FsWrite
+            .invoke(json!({"path": "fresh.rs", "content": "fn x() {}\n"}), &ctx)
+            .await
+            .unwrap();
+        assert!(ctx.repo_root.join("fresh.rs").exists());
+    }
+
     #[tokio::test]
     async fn fs_list_returns_sorted_entries() {
         let (_d, ctx) = fixture();
@@ -521,6 +816,126 @@ mod tests {
         assert!(
             matches!(err, ToolError::PathEscape { .. }),
             "expected PathEscape, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn strip_raw_string_wrapper_removes_r_hash_quotes() {
+        let input = r##"r#"[package]\nname = "test""#"##.to_string();
+        let result = strip_raw_string_wrapper(input);
+        assert!(result.starts_with("[package]"));
+        assert!(!result.contains("r#\""));
+    }
+
+    #[test]
+    fn strip_raw_string_wrapper_leaves_normal_content_alone() {
+        let input = "pub fn greet() -> &'static str {\n    \"hello\"\n}\n".to_string();
+        let result = strip_raw_string_wrapper(input.clone());
+        assert_eq!(result, input);
+    }
+
+    #[test]
+    fn strip_raw_string_wrapper_handles_double_hashes() {
+        let input = "r##\"some content\"##".to_string();
+        let result = strip_raw_string_wrapper(input);
+        assert_eq!(result, "some content");
+    }
+
+    #[tokio::test]
+    async fn fs_patch_applies_single_replacement() {
+        let (_d, ctx) = fixture();
+        std::fs::write(ctx.repo_root.join("a.txt"), "hello world\n").unwrap();
+        let out = FsPatch
+            .invoke(
+                json!({
+                    "path": "a.txt",
+                    "patches": [{"old": "hello", "new": "goodbye"}]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["patches_applied"], 1);
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("a.txt")).unwrap();
+        assert_eq!(on_disk, "goodbye world\n");
+    }
+
+    #[tokio::test]
+    async fn fs_patch_applies_multiple_replacements() {
+        let (_d, ctx) = fixture();
+        std::fs::write(ctx.repo_root.join("b.txt"), "aaa bbb ccc\n").unwrap();
+        let out = FsPatch
+            .invoke(
+                json!({
+                    "path": "b.txt",
+                    "patches": [
+                        {"old": "aaa", "new": "AAA"},
+                        {"old": "ccc", "new": "CCC"}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["patches_applied"], 2);
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("b.txt")).unwrap();
+        assert_eq!(on_disk, "AAA bbb CCC\n");
+    }
+
+    #[tokio::test]
+    async fn fs_patch_rejects_missing_old_text() {
+        let (_d, ctx) = fixture();
+        std::fs::write(ctx.repo_root.join("c.txt"), "hello\n").unwrap();
+        let err = FsPatch
+            .invoke(
+                json!({
+                    "path": "c.txt",
+                    "patches": [{"old": "not_here", "new": "x"}]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    #[tokio::test]
+    async fn fs_patch_rejects_ambiguous_match() {
+        let (_d, ctx) = fixture();
+        std::fs::write(ctx.repo_root.join("d.txt"), "aaa aaa bbb\n").unwrap();
+        let err = FsPatch
+            .invoke(
+                json!({
+                    "path": "d.txt",
+                    "patches": [{"old": "aaa", "new": "x"}]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    #[tokio::test]
+    async fn fs_patch_syntax_fuse_rejects_broken_result() {
+        let (_d, ctx) = fixture();
+        std::fs::create_dir_all(ctx.repo_root.join("src")).unwrap();
+        std::fs::write(ctx.repo_root.join("src/valid.rs"), "fn main() {}\n").unwrap();
+        let err = FsPatch
+            .invoke(
+                json!({
+                    "path": "src/valid.rs",
+                    "patches": [{"old": "fn main() {}", "new": "fn main() {"}]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs { .. }));
+        let on_disk = std::fs::read_to_string(ctx.repo_root.join("src/valid.rs")).unwrap();
+        assert_eq!(
+            on_disk, "fn main() {}\n",
+            "file should not be modified on syntax error"
         );
     }
 

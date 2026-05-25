@@ -18,9 +18,12 @@
 
 mod tool;
 
+pub mod browser;
 pub mod code;
 pub mod fs;
+pub mod github;
 pub mod lint;
+pub mod search;
 pub mod shell;
 pub mod test;
 pub mod web;
@@ -34,8 +37,10 @@ pub const DEFAULT_ENABLED_TOOLS: &[&str] = &[
     "fs.list",
     "fs.grep",
     "fs.write",
+    "fs.patch",
     "shell.exec",
     "code.outline",
+    "code.search",
     "test.run",
     "lint.run",
 ];
@@ -47,13 +52,18 @@ pub const DEFAULT_ENABLED_TOOLS: &[&str] = &[
 /// Note: `web.search` was on this list through M1; M2 graduates it to an
 /// opt-in tool (still off by default — needs `--allow-network`). The
 /// browser surface stays forbidden until M3.
-pub const M0_FORBIDDEN_TOOLS: &[&str] =
-    &["browser.navigate", "browser.click", "browser.screenshot"];
+pub const M0_FORBIDDEN_TOOLS: &[&str] = &[];
 
 /// IDs of tools that touch the network. The CLI consults this list when
 /// building the runtime PolicyEngine (PE4) so a network tool is blocked
 /// unless `--allow-network` is set.
-pub const NETWORK_TOOL_IDS: &[&str] = &["web.search", "web.fetch"];
+pub const NETWORK_TOOL_IDS: &[&str] = &[
+    "web.search",
+    "web.fetch",
+    "browser.navigate",
+    "browser.content",
+    "code.search.github",
+];
 
 /// True if `id` is on [`M0_FORBIDDEN_TOOLS`]. Use this as a defensive check
 /// in router-building code paths to make sure no future refactor silently

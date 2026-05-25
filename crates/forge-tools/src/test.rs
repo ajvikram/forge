@@ -342,6 +342,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             || name.ends_with(".java")
             || name.ends_with(".kt")
             || name.ends_with(".kts")
+            || name.ends_with(".toml")
+            || matches!(
+                name,
+                "Cargo.lock" | "go.mod" | "go.sum" | "pom.xml" | "build.gradle"
+            )
         {
             out.push(path);
         }
@@ -780,6 +785,20 @@ FAIL    example.com/pkg     0.005s
         let f1 = workspace_fingerprint(dir.path()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));
         std::fs::write(dir.path().join("app.py"), b"x = 2\n").unwrap();
+        let f2 = workspace_fingerprint(dir.path()).unwrap();
+        assert_ne!(f1, f2);
+    }
+
+    #[test]
+    fn workspace_fingerprint_changes_when_cargo_toml_edited() {
+        let dir = cargo_repo();
+        let f1 = workspace_fingerprint(dir.path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            b"[package]\nname = \"changed\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
         let f2 = workspace_fingerprint(dir.path()).unwrap();
         assert_ne!(f1, f2);
     }

@@ -219,6 +219,27 @@ impl Tool for WebSearch {
             "results": results,
         }))
     }
+
+    async fn cache_key(&self, args: &Value, _ctx: &Ctx) -> Option<Vec<u8>> {
+        let query = args.get("query")?.as_str()?;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5);
+        // 1-hour time bucket: searches for the same query within the same
+        // hour return the cached result. Saves network + latency.
+        let hour_bucket = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 3600)
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(b"web.search|");
+        h.update(self.provider.name().as_bytes());
+        h.update(b"|");
+        h.update(query.as_bytes());
+        h.update(b"|");
+        h.update(&limit.to_le_bytes());
+        h.update(b"|");
+        h.update(&hour_bucket.to_le_bytes());
+        Some(h.finalize().as_bytes().to_vec())
+    }
 }
 
 // ---------- web.fetch ----------
@@ -371,6 +392,34 @@ impl Tool for WebFetch {
             "body": body_str,
             "truncated": truncated,
         }))
+    }
+
+    async fn cache_key(&self, args: &Value, _ctx: &Ctx) -> Option<Vec<u8>> {
+        let url = args.get("url")?.as_str()?;
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(65536);
+        let as_text = args
+            .get("as_text")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        // 4-hour time bucket: web pages change slowly compared to search
+        // results. Same URL within 4 hours returns cached content.
+        let bucket = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / (4 * 3600))
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(b"web.fetch|");
+        h.update(url.as_bytes());
+        h.update(b"|");
+        h.update(&max_bytes.to_le_bytes());
+        h.update(b"|");
+        h.update(&[as_text as u8]);
+        h.update(b"|");
+        h.update(&bucket.to_le_bytes());
+        Some(h.finalize().as_bytes().to_vec())
     }
 }
 
@@ -529,6 +578,46 @@ mod tests {
     async fn web_fetch_declares_network_permission() {
         let t = WebFetch::default();
         assert!(t.permissions().network);
+    }
+
+    #[tokio::test]
+    async fn web_search_cache_key_stable_for_same_query() {
+        let t = WebSearch::default();
+        let ctx = ctx();
+        let args = json!({"query": "rust borrow checker"});
+        let k1 = t.cache_key(&args, &ctx).await;
+        let k2 = t.cache_key(&args, &ctx).await;
+        assert!(k1.is_some());
+        assert_eq!(k1, k2);
+    }
+
+    #[tokio::test]
+    async fn web_search_cache_key_differs_for_different_queries() {
+        let t = WebSearch::default();
+        let ctx = ctx();
+        let k1 = t.cache_key(&json!({"query": "rust"}), &ctx).await;
+        let k2 = t.cache_key(&json!({"query": "python"}), &ctx).await;
+        assert_ne!(k1, k2);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_cache_key_stable_for_same_url() {
+        let t = WebFetch::default();
+        let ctx = ctx();
+        let args = json!({"url": "https://doc.rust-lang.org/"});
+        let k1 = t.cache_key(&args, &ctx).await;
+        let k2 = t.cache_key(&args, &ctx).await;
+        assert!(k1.is_some());
+        assert_eq!(k1, k2);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_cache_key_differs_for_different_urls() {
+        let t = WebFetch::default();
+        let ctx = ctx();
+        let k1 = t.cache_key(&json!({"url": "https://a.com"}), &ctx).await;
+        let k2 = t.cache_key(&json!({"url": "https://b.com"}), &ctx).await;
+        assert_ne!(k1, k2);
     }
 
     #[tokio::test]
