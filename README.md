@@ -4,8 +4,12 @@
 > a deterministic agent loop, with persistent memory, structural code awareness,
 > a hard policy boundary around every tool call, and bit-identical replay.
 
-**Status:** v0.1.0, code-complete through M3 + memory/sandbox/summarization
-extensions. Live-verified end-to-end against `qwen2.5-coder:32b-instruct-q5_K_M`.
+**Status:** v0.1.0 shipped (M0–M3 closed). M4 in flight on `main`: MCP client,
+multi-call tool-shim, parallel read-only dispatch, green-light auto-exit, plus
+robustness fixes for Qwen2.5-Coder and Gemma 4. See
+[M4-PLAN.md](M4-PLAN.md) and [CHANGELOG.md](CHANGELOG.md#unreleased--m4-in-flight)
+for the in-progress surface, including a known dogfood regression on empty
+repos.
 
 ```
 $ forge do "add a function called greet that returns 'hello, world' in src/lib.rs"
@@ -49,10 +53,13 @@ stays cheap to swap.
 | **Replay** | `forge replay <run_id>` reconstructs a past run from its transcript with a scripted LLM and the memo cache |
 | **Policies** | PE1 syntax-on-disk · PE2 test-first · PE3 shell allowlist · PE4 network boundary |
 | **Languages** | Tests: Rust (nextest), Python (pytest), Go, Java (Maven), Kotlin (Gradle). Lints: clippy/fmt, ruff, gofmt + golangci-lint. AST: Rust, Python (tree-sitter) |
-| **Network** | `web.search` (DuckDuckGo HTML) + `web.fetch` (HTTP GET, HTML→text). Off by default; PE4 gates both |
+| **Network** | `web.search` (DuckDuckGo HTML) + `web.fetch` (HTTP GET, HTML→text), both cache-key'd. Off by default; PE4 gates both |
+| **MCP** *(M4, unreleased)* | External tool servers via Model Context Protocol — declared in `~/.forge/config.toml`, bridged into the agent loop as `mcp.<server>.<name>` |
 | **Sandboxing** | `--sandbox <image>` wraps every `shell.exec` in `docker/podman run --network=none -v repo:/work` |
 | **Mode pipeline** | Spec → Architect → Impl → Verify (Verify is read-only) |
 | **Tool catalog** | Auditable via `forge config show`; expanded only via `--allow-shell`/`--allow-network` |
+| **Tool-call shim** | Multi-call extraction from inline JSON; strips leaked chat-template tokens (`<\|im_start\|>`) and Rust raw-string wrappers (`r#"..."#`) seen on Qwen and Gemma 4 |
+| **Loop dispatch** | Read-only tool batches fan out concurrently via `futures::join_all`; mixed batches stay sequential. Green-light auto-exit when `test.run` passes |
 
 ---
 
@@ -102,6 +109,9 @@ crates/
                  MemoTool wrapper, EpisodeStore
   forge-ast      tree-sitter parse + outline + syntax validate (Rust, Python)
   forge-pe       Policy trait, PolicyEngine, four concrete policies
+  forge-mcp      MCP (Model Context Protocol) client — spawn external tool
+                 servers over JSON-RPC stdio, bridge into the tool router
+                 as `mcp.<server>.<name>` (M4, unreleased)
   forge-core     Agent loop (run_task), mode engine, compaction,
                  checkpoint, episodic memory, replay, transcript, render
   forge-cli      `forge` binary: argparse, command dispatch, subcommands
@@ -182,6 +192,7 @@ FORGE_OLLAMA_MODEL=qwen2.5-coder:7b scripts/m0-dogfood.sh   # smaller model
 - [M1-PLAN.md](M1-PLAN.md) — M1 capabilities (closed)
 - [M2-PLAN.md](M2-PLAN.md) — M2 PE + adapters (closed)
 - [M3-PLAN.md](M3-PLAN.md) — M3 web.fetch + JVM (closed)
+- [M4-PLAN.md](M4-PLAN.md) — M4 MCP + loop robustness (**in flight**)
 - [M0-DOGFOOD.md](M0-DOGFOOD.md) — exit criterion + live numbers
 - [CHANGELOG.md](CHANGELOG.md) — what shipped where
 - [USER-GUIDE.md](USER-GUIDE.md) — end-user reference
