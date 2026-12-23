@@ -4,7 +4,7 @@
   "history": [
     {
       "role": "system",
-      "content": "You are a local coding agent operating inside a project.\nTools available: fs.read, fs.write, fs.list, fs.grep, code.outline, test.run, lint.run, shell.exec.\n\nTask: add greet that returns hello, world to src/lib.rs\n\nInspect the repository and make the change. Use fs.read / fs.list / code.outline before editing. Use test.run to confirm changes compile and pass tests; use lint.run to confirm style. When the task is complete AND the tests pass AND lint is clean, reply with the single token DONE on its own line. Do not reply DONE while you still need to call a tool."
+      "content": "You are a coding agent. You communicate ONLY through tool calls.\n\nTools: fs.read, fs.write, fs.patch, fs.list, fs.grep, code.outline, test.run, lint.run, shell.exec\nTask: add greet that returns hello, world to src/lib.rs\n\nRULES:\n1. Do NOT output prose or explanations — only emit tool-call JSON objects.\n2. Workflow: fs.read existing files → write code → test.run → lint.run {\"fix\":true} → DONE.\n3. When to use fs.write vs fs.patch:\n   - fs.write: Use when creating NEW files or when rewriting most of a file. Always provide the COMPLETE file content.\n   - fs.patch: Use ONLY for small edits to LARGE existing files. The `old` text must match the file EXACTLY (copy-paste precision). If fs.patch fails, switch to fs.write.\n4. When test.run shows 0 failures AND lint.run shows ok:true, output DONE immediately.\n5. If test.run or lint.run fails, fix the issue then re-run them.\n6. If you cannot fix an error after one attempt, use web.search to look up the correct solution before retrying.\n7. Never re-write a file that already passes tests — move on.\n8. Output the DONE token alone when finished. Do not call any tool alongside DONE."
     },
     {
       "role": "user",
@@ -25,7 +25,7 @@
     },
     {
       "role": "tool",
-      "content": "{\"entries\":[{\"kind\":\"dir\",\"name\":\".forge\"},{\"kind\":\"dir\",\"name\":\"src\"}],\"path\":\"/private/var/folders/wk/tbs0bvyd6477f1zvcc8zl4gm0000gn/T/.tmpl2Z7rv\"}",
+      "content": "{\"entries\":[{\"kind\":\"dir\",\"name\":\".forge\"},{\"kind\":\"file\",\"name\":\"Cargo.toml\"},{\"kind\":\"dir\",\"name\":\"src\"}],\"path\":\"/workspace\"}",
       "tool_call_id": "call_list_1"
     },
     {
@@ -43,17 +43,17 @@
     },
     {
       "role": "tool",
-      "content": "{\"content\":\"// placeholder\\n\",\"path\":\"/private/var/folders/wk/tbs0bvyd6477f1zvcc8zl4gm0000gn/T/.tmpl2Z7rv/src/lib.rs\"}",
+      "content": "{\"content\":\"// placeholder\\n\",\"path\":\"/workspace/src/lib.rs\"}",
       "tool_call_id": "call_read_1"
     }
   ],
   "budgets": {
     "total_tool_calls": 2,
     "total_tokens": 0,
-    "started_at_unix_ms": 1779572162080
+    "started_at_unix_ms": 1798067701626
   },
   "written_files": [],
-  "harness_version": "0.0.1",
+  "harness_version": "0.1.0",
   "task": "add greet that returns hello, world to src/lib.rs",
   "model": "selftest-mock"
 }

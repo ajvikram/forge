@@ -32,9 +32,11 @@ for entry in "$CORPUS"/*/; do
   workdir="$(mktemp -d)"
   mkdir -p "$workdir/.forge/runs/$name"
   cp -r "$entry"/* "$workdir/.forge/runs/$name/"
-  # Recreate the baseline fixture (matches the selftest seed).
+  # Recreate the baseline fixture (matches the selftest seed). Cargo.toml gives
+  # the recorded `test.run` step a crate to test.
   mkdir -p "$workdir/src"
-  printf '// M0 dogfood fixture. The agent should be able to add a `greet` function\n// here that returns "hello, world".\n' > "$workdir/src/lib.rs"
+  printf '// placeholder\n' > "$workdir/src/lib.rs"
+  printf '[package]\nname = "forge_selftest"\nversion = "0.0.0"\nedition = "2021"\n' > "$workdir/Cargo.toml"
 
   printf '\n=== replay: %s ===\n' "$name"
   if "$FORGE" replay "$name" --repo "$workdir" --quiet > /dev/null; then
