@@ -120,7 +120,12 @@ impl Tool for GitStatus {
         let out = run_git(
             self.id(),
             &ctx.repo_root,
-            &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+            ],
             DEFAULT_TIMEOUT_S,
         )
         .await?;
@@ -160,8 +165,10 @@ pub fn parse_porcelain_v2(s: &str) -> Value {
             let tokens: Vec<&str> = rest.splitn(8, ' ').collect();
             if tokens.len() == 8 {
                 let xy = tokens[0];
-                let (index_c, worktree_c) =
-                    (xy.chars().next().unwrap_or('?'), xy.chars().nth(1).unwrap_or('?'));
+                let (index_c, worktree_c) = (
+                    xy.chars().next().unwrap_or('?'),
+                    xy.chars().nth(1).unwrap_or('?'),
+                );
                 files.push(json!({
                     "path": tokens[7],
                     "index": index_c.to_string(),
@@ -174,8 +181,10 @@ pub fn parse_porcelain_v2(s: &str) -> Value {
             let tokens: Vec<&str> = rest.splitn(9, ' ').collect();
             if tokens.len() == 9 {
                 let xy = tokens[0];
-                let (index_c, worktree_c) =
-                    (xy.chars().next().unwrap_or('?'), xy.chars().nth(1).unwrap_or('?'));
+                let (index_c, worktree_c) = (
+                    xy.chars().next().unwrap_or('?'),
+                    xy.chars().nth(1).unwrap_or('?'),
+                );
                 let mut path_split = tokens[8].splitn(2, '\t');
                 let new_path = path_split.next().unwrap_or("");
                 let orig_path = path_split.next().unwrap_or("");
@@ -356,7 +365,11 @@ impl Tool for GitLog {
                 return Err(ToolError::PathEscape { path: p.clone() });
             }
         }
-        let fmt = format!("%H{f}%an{f}%ae{f}%aI{f}%s{r}", f = LOG_SEPARATOR, r = LOG_RECORD);
+        let fmt = format!(
+            "%H{f}%an{f}%ae{f}%aI{f}%s{r}",
+            f = LOG_SEPARATOR,
+            r = LOG_RECORD
+        );
         let limit_arg = format!("-{limit}");
         let pretty_arg = format!("--pretty=format:{fmt}");
         let mut argv: Vec<&str> = vec!["log", &limit_arg, &pretty_arg];
@@ -471,7 +484,14 @@ impl Tool for GitShow {
                 header[5].trim().to_string(),
             )
         } else {
-            (args.rev.clone(), String::new(), String::new(), String::new(), String::new(), String::new())
+            (
+                args.rev.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         };
 
         // Diff body.
@@ -661,10 +681,11 @@ impl Tool for GitBranch {
         Permissions::git_write()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: BranchArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: BranchArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         match args.action {
             BranchAction::List => {
                 let out = run_git(
@@ -754,10 +775,11 @@ impl Tool for GitCommit {
         Permissions::git_write()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: CommitArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: CommitArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         if args.message.trim().is_empty() {
             return Err(ToolError::InvalidArgs {
                 tool: self.id().to_string(),
@@ -790,7 +812,13 @@ impl Tool for GitCommit {
             commit_args.push(format!("--author={a}"));
         }
         let commit_args_ref: Vec<&str> = commit_args.iter().map(|s| s.as_str()).collect();
-        let out = run_git(self.id(), &ctx.repo_root, &commit_args_ref, DEFAULT_TIMEOUT_S).await?;
+        let out = run_git(
+            self.id(),
+            &ctx.repo_root,
+            &commit_args_ref,
+            DEFAULT_TIMEOUT_S,
+        )
+        .await?;
         if let Some(e) = exit_to_err(self.id(), &out) {
             return Err(e);
         }
@@ -1658,7 +1686,9 @@ mod tests {
         let v = GitStatus.invoke(json!({}), &ctx).await.unwrap();
         assert_eq!(v["clean"], false);
         let files = v["files"].as_array().unwrap();
-        assert!(files.iter().any(|f| f["path"] == "a.txt" && f["kind"] == "untracked"));
+        assert!(files
+            .iter()
+            .any(|f| f["path"] == "a.txt" && f["kind"] == "untracked"));
     }
 
     #[tokio::test]
@@ -1666,10 +1696,7 @@ mod tests {
         let (_dir, ctx) = init_repo();
         write_file(&ctx, "a.txt", "hi");
         let v = GitCommit
-            .invoke(
-                json!({"message": "add a.txt", "add": ["a.txt"]}),
-                &ctx,
-            )
+            .invoke(json!({"message": "add a.txt", "add": ["a.txt"]}), &ctx)
             .await
             .unwrap();
         let sha = v["sha"].as_str().unwrap();
@@ -1695,10 +1722,7 @@ mod tests {
     async fn commit_refuses_path_escape() {
         let (_dir, ctx) = init_repo();
         let err = GitCommit
-            .invoke(
-                json!({"message": "x", "add": ["../../etc/passwd"]}),
-                &ctx,
-            )
+            .invoke(json!({"message": "x", "add": ["../../etc/passwd"]}), &ctx)
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::PathEscape { .. }));
@@ -1863,10 +1887,7 @@ author-time 1700000000
             .invoke(json!({"message": "add hi", "add": ["a.txt"]}), &ctx)
             .await
             .unwrap();
-        let v = GitShow
-            .invoke(json!({"rev": "HEAD"}), &ctx)
-            .await
-            .unwrap();
+        let v = GitShow.invoke(json!({"rev": "HEAD"}), &ctx).await.unwrap();
         assert_eq!(v["subject"], "add hi");
         let files = v["files"].as_array().unwrap();
         assert_eq!(files[0]["path"], "a.txt");
@@ -1875,10 +1896,7 @@ author-time 1700000000
     #[tokio::test]
     async fn show_rejects_empty_rev() {
         let (_dir, ctx) = init_repo();
-        let err = GitShow
-            .invoke(json!({"rev": ""}), &ctx)
-            .await
-            .unwrap_err();
+        let err = GitShow.invoke(json!({"rev": ""}), &ctx).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
     }
 
@@ -1897,7 +1915,9 @@ author-time 1700000000
             .unwrap();
         assert_eq!(v["current"], "main");
         let branches = v["branches"].as_array().unwrap();
-        assert!(branches.iter().any(|b| b["name"] == "main" && b["current"] == true));
+        assert!(branches
+            .iter()
+            .any(|b| b["name"] == "main" && b["current"] == true));
     }
 
     #[tokio::test]
@@ -1954,10 +1974,7 @@ author-time 1700000000
     #[tokio::test]
     async fn add_rejects_empty_paths() {
         let (_dir, ctx) = init_repo();
-        let err = GitAdd
-            .invoke(json!({"paths": []}), &ctx)
-            .await
-            .unwrap_err();
+        let err = GitAdd.invoke(json!({"paths": []}), &ctx).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
     }
 
@@ -2018,7 +2035,10 @@ author-time 1700000000
             .unwrap();
         let entries = v["entries"].as_array().unwrap();
         assert!(!entries.is_empty());
-        GitStash.invoke(json!({"action": "pop"}), &ctx).await.unwrap();
+        GitStash
+            .invoke(json!({"action": "pop"}), &ctx)
+            .await
+            .unwrap();
     }
 
     // ---- destructive ----
@@ -2043,10 +2063,7 @@ author-time 1700000000
     #[tokio::test]
     async fn reset_rejects_empty_ref() {
         let (_dir, ctx) = init_repo();
-        let err = GitReset
-            .invoke(json!({"ref": ""}), &ctx)
-            .await
-            .unwrap_err();
+        let err = GitReset.invoke(json!({"ref": ""}), &ctx).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
     }
 

@@ -51,7 +51,11 @@ impl GhRunner for GhCliRunner {
             tool: "gh".into(),
             source,
         })?;
-        let waited = timeout(Duration::from_secs(DEFAULT_TIMEOUT_S), child.wait_with_output()).await;
+        let waited = timeout(
+            Duration::from_secs(DEFAULT_TIMEOUT_S),
+            child.wait_with_output(),
+        )
+        .await;
         let output = match waited {
             Ok(res) => res.map_err(|source| ToolError::Io {
                 tool: "gh".into(),
@@ -124,10 +128,11 @@ impl Tool for GhPrView {
         Permissions::git_network()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: PrViewArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: PrViewArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         let mut argv: Vec<String> = vec!["pr".into(), "view".into()];
         if let Some(n) = args.number {
             argv.push(n.to_string());
@@ -135,9 +140,8 @@ impl Tool for GhPrView {
         argv.push("--json".into());
         argv.push(PR_VIEW_FIELDS.into());
         let stdout = self.runner.run(&ctx.repo_root, &argv).await?;
-        serde_json::from_str::<Value>(&stdout).map_err(|e| ToolError::Other(format!(
-            "gh.pr.view: failed to parse JSON: {e}"
-        )))
+        serde_json::from_str::<Value>(&stdout)
+            .map_err(|e| ToolError::Other(format!("gh.pr.view: failed to parse JSON: {e}")))
     }
 }
 
@@ -200,10 +204,11 @@ impl Tool for GhPrList {
         Permissions::git_network()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: PrListArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: PrListArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         let limit = args.limit.unwrap_or(30).clamp(1, 200);
         let mut argv: Vec<String> = vec![
             "pr".into(),
@@ -283,10 +288,11 @@ impl Tool for GhPrDiff {
         Permissions::git_network()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: PrDiffArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: PrDiffArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         let max = args.max_bytes.unwrap_or(64 * 1024);
         let mut argv: Vec<String> = vec!["pr".into(), "diff".into()];
         if let Some(n) = args.number {
@@ -483,10 +489,11 @@ impl Tool for GhRunView {
         Permissions::git_network()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: RunViewArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: RunViewArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         if let Some(id) = args.run_id {
             let argv = vec![
                 "run".to_string(),
@@ -585,10 +592,11 @@ impl Tool for GhPrCreate {
         Permissions::pr_write()
     }
     async fn invoke(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let args: PrCreateArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-            tool: self.id().to_string(),
-            detail: e.to_string(),
-        })?;
+        let args: PrCreateArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+                tool: self.id().to_string(),
+                detail: e.to_string(),
+            })?;
         if args.title.trim().is_empty() {
             return Err(ToolError::InvalidArgs {
                 tool: self.id().to_string(),
@@ -1141,7 +1149,9 @@ mod tests {
 
     #[tokio::test]
     async fn pr_view_with_number_passes_it_through() {
-        let stub = Arc::new(StubRunner::new(Ok(r#"{"number": 42, "title": "fix"}"#.into())));
+        let stub = Arc::new(StubRunner::new(Ok(
+            r#"{"number": 42, "title": "fix"}"#.into()
+        )));
         let tool = GhPrView::with_runner(stub.clone());
         let v = tool.invoke(json!({"number": 42}), &ctx()).await.unwrap();
         assert_eq!(v["number"], 42);
@@ -1192,7 +1202,9 @@ mod tests {
 
     #[tokio::test]
     async fn pr_create_passes_title_and_body() {
-        let stub = Arc::new(StubRunner::new(Ok("https://github.com/x/y/pull/12\n".into())));
+        let stub = Arc::new(StubRunner::new(Ok(
+            "https://github.com/x/y/pull/12\n".into()
+        )));
         let tool = GhPrCreate::with_runner(stub.clone());
         let v = tool
             .invoke(
@@ -1299,10 +1311,7 @@ mod tests {
     async fn pr_list_clamps_limit() {
         let stub = Arc::new(StubRunner::new(Ok("[]".into())));
         let tool = GhPrList::with_runner(stub.clone());
-        let _ = tool
-            .invoke(json!({"limit": 10000}), &ctx())
-            .await
-            .unwrap();
+        let _ = tool.invoke(json!({"limit": 10000}), &ctx()).await.unwrap();
         let args = &stub.calls()[0];
         // Limit clamps to 200 max.
         assert!(args.iter().any(|s| s == "200"));
@@ -1339,10 +1348,7 @@ mod tests {
             r#"[{"name": "build", "state": "SUCCESS"}]"#.into(),
         )));
         let tool = GhPrChecks::with_runner(stub);
-        let v = tool
-            .invoke(json!({"number": 42}), &ctx())
-            .await
-            .unwrap();
+        let v = tool.invoke(json!({"number": 42}), &ctx()).await.unwrap();
         let checks = v["checks"].as_array().unwrap();
         assert_eq!(checks[0]["name"], "build");
     }
@@ -1353,10 +1359,7 @@ mod tests {
     async fn issue_view_passes_number() {
         let stub = Arc::new(StubRunner::new(Ok(r#"{"number": 7}"#.into())));
         let tool = GhIssueView::with_runner(stub.clone());
-        let v = tool
-            .invoke(json!({"number": 7}), &ctx())
-            .await
-            .unwrap();
+        let v = tool.invoke(json!({"number": 7}), &ctx()).await.unwrap();
         assert_eq!(v["number"], 7);
         let args = &stub.calls()[0];
         assert_eq!(args[0], "issue");
@@ -1382,10 +1385,7 @@ mod tests {
     async fn run_view_views_single_when_id() {
         let stub = Arc::new(StubRunner::new(Ok(r#"{"databaseId": 42}"#.into())));
         let tool = GhRunView::with_runner(stub.clone());
-        let v = tool
-            .invoke(json!({"run_id": "42"}), &ctx())
-            .await
-            .unwrap();
+        let v = tool.invoke(json!({"run_id": "42"}), &ctx()).await.unwrap();
         assert_eq!(v["databaseId"], 42);
         let args = &stub.calls()[0];
         assert_eq!(args[1], "view");
@@ -1407,7 +1407,9 @@ mod tests {
 
     #[tokio::test]
     async fn pr_comment_passes_number_and_body() {
-        let stub = Arc::new(StubRunner::new(Ok("https://github.com/x/y/pull/1#c1\n".into())));
+        let stub = Arc::new(StubRunner::new(Ok(
+            "https://github.com/x/y/pull/1#c1\n".into()
+        )));
         let tool = GhPrComment::with_runner(stub.clone());
         let v = tool
             .invoke(json!({"number": 1, "body": "looks good"}), &ctx())
@@ -1511,7 +1513,9 @@ mod tests {
 
     #[tokio::test]
     async fn issue_create_joins_labels_and_assignees() {
-        let stub = Arc::new(StubRunner::new(Ok("https://github.com/x/y/issues/3\n".into())));
+        let stub = Arc::new(StubRunner::new(Ok(
+            "https://github.com/x/y/issues/3\n".into()
+        )));
         let tool = GhIssueCreate::with_runner(stub.clone());
         let v = tool
             .invoke(

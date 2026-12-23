@@ -34,13 +34,12 @@ use forge_tools::{
     code::CodeOutline,
     fs::{FsGrep, FsList, FsPatch, FsRead, FsWrite},
     gh::{
-        GhIssueComment, GhIssueCreate, GhIssueView, GhPrChecks, GhPrComment, GhPrCreate,
-        GhPrDiff, GhPrList, GhPrMerge, GhPrReview, GhPrView, GhRunView,
+        GhIssueComment, GhIssueCreate, GhIssueView, GhPrChecks, GhPrComment, GhPrCreate, GhPrDiff,
+        GhPrList, GhPrMerge, GhPrReview, GhPrView, GhRunView,
     },
     git::{
-        GitAdd, GitBlame, GitBranch, GitBranchDelete, GitCheckout, GitCommit, GitDiff,
-        GitFetch, GitLog, GitPull, GitPush, GitPushForce, GitReset, GitShow, GitStash,
-        GitStatus,
+        GitAdd, GitBlame, GitBranch, GitBranchDelete, GitCheckout, GitCommit, GitDiff, GitFetch,
+        GitLog, GitPull, GitPush, GitPushForce, GitReset, GitShow, GitStash, GitStatus,
     },
     github::GitHubCodeSearch,
     is_forbidden_in_m0,
@@ -494,7 +493,9 @@ fn default_policy_engine(
     pe.register(Arc::new(ShellAllowlistPolicy::default_m0()));
     pe.register(Arc::new(NetworkBoundaryPolicy::new(network_tool_ids)));
     pe.register(Arc::new(PrWriteBoundaryPolicy::new(pr_write_tool_ids)));
-    pe.register(Arc::new(DangerousGitBoundaryPolicy::new(dangerous_tool_ids)));
+    pe.register(Arc::new(DangerousGitBoundaryPolicy::new(
+        dangerous_tool_ids,
+    )));
     Arc::new(pe)
 }
 
@@ -644,7 +645,11 @@ async fn cmd_do(
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(
+            NETWORK_TOOL_IDS,
+            PR_WRITE_TOOL_IDS,
+            DANGEROUS_GIT_TOOL_IDS,
+        )),
         allow_shell,
         allow_network,
         allow_pr_write,
@@ -788,7 +793,11 @@ async fn cmd_resume_or_fork(
         cancel_signal: None,
         resume_from: Some(ck),
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(
+            NETWORK_TOOL_IDS,
+            PR_WRITE_TOOL_IDS,
+            DANGEROUS_GIT_TOOL_IDS,
+        )),
         allow_shell,
         allow_network,
         allow_pr_write,
@@ -853,7 +862,14 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
 
     let cache = open_repo_cache(&repo_root)?;
     let router = Arc::new(build_router(
-        false, false, false, false, None, Some(cache), vec![], None,
+        false,
+        false,
+        false,
+        false,
+        None,
+        Some(cache),
+        vec![],
+        None,
     ));
     let renderer: Arc<dyn Renderer> = if quiet {
         Arc::new(QuietRenderer)
@@ -873,7 +889,11 @@ async fn cmd_replay(cli: &Cli, run_id: &str, repo: Option<PathBuf>, quiet: bool)
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(
+            NETWORK_TOOL_IDS,
+            PR_WRITE_TOOL_IDS,
+            DANGEROUS_GIT_TOOL_IDS,
+        )),
         allow_shell: false,
         allow_network: false,
         allow_pr_write: false,
@@ -1088,7 +1108,11 @@ async fn cmd_selftest(keep: bool) -> Result<()> {
         cancel_signal: None,
         resume_from: None,
         compactor: Some(Compactor::default_pipeline()),
-        policy_engine: Some(default_policy_engine(NETWORK_TOOL_IDS, PR_WRITE_TOOL_IDS, DANGEROUS_GIT_TOOL_IDS)),
+        policy_engine: Some(default_policy_engine(
+            NETWORK_TOOL_IDS,
+            PR_WRITE_TOOL_IDS,
+            DANGEROUS_GIT_TOOL_IDS,
+        )),
         allow_shell: false,
         allow_network: false,
         allow_pr_write: false,

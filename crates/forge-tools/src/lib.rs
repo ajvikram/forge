@@ -188,6 +188,10 @@ mod lockdown_tests {
             .iter()
             .filter(|id| DANGEROUS_GIT_TOOL_IDS.contains(id))
             .collect();
-        assert_eq!(overlap, vec![&"gh.pr.merge"], "unexpected overlap: {overlap:?}");
+        assert_eq!(
+            overlap,
+            vec![&"gh.pr.merge"],
+            "unexpected overlap: {overlap:?}"
+        );
     }
 }

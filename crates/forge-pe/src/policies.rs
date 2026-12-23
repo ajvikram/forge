@@ -169,9 +169,7 @@ impl Policy for PrWriteBoundaryPolicy {
             return Verdict::Allow;
         }
         Verdict::Block {
-            reason: format!(
-                "tool '{tool_id}' publishes to GitHub and requires --allow-pr-write"
-            ),
+            reason: format!("tool '{tool_id}' publishes to GitHub and requires --allow-pr-write"),
         }
     }
 }
@@ -202,9 +200,7 @@ impl Policy for DangerousGitBoundaryPolicy {
             return Verdict::Allow;
         }
         Verdict::Block {
-            reason: format!(
-                "tool '{tool_id}' is destructive and requires --allow-dangerous-git"
-            ),
+            reason: format!("tool '{tool_id}' is destructive and requires --allow-dangerous-git"),
         }
     }
 }
