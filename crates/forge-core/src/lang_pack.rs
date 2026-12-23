@@ -87,7 +87,7 @@ impl LanguagePack {
             .filter(|(sc, _)| *sc > 0)
             .collect();
         // Higher score first; for ties, preserve declared order for stability.
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored.into_iter().take(k).map(|(_, s)| s).collect()
     }
 
