@@ -201,4 +201,4 @@ FORGE_OLLAMA_MODEL=qwen2.5-coder:7b scripts/m0-dogfood.sh   # smaller model
 
 ## License
 
-Apache-2.0.
+[MIT](LICENSE).
